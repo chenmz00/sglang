@@ -36,6 +36,7 @@ import logging
 import os
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from multiprocessing import shared_memory
 from pathlib import Path
@@ -90,6 +91,7 @@ class KTConfig:
         numa_nodes: Optional explicit NUMA node ids for each KT threadpool
         weight_path: Path to CPU quantized weights
         chunked_prefill_size: Chunk size for prefill computation
+        max_prefill_tokens: Maximum aggregate tokens in one prefill batch
         method: CPU computation method (e.g., "int4")
         num_layers: Total number of layers in the model (optional)
         gpu_prefill_token_threshold: token threshold for enabling full GPU fallback
@@ -103,6 +105,7 @@ class KTConfig:
     threadpool_count: int
     weight_path: str
     chunked_prefill_size: int
+    max_prefill_tokens: int
     max_deferred_experts_per_token: int
     method: str
     numa_nodes: Optional[List[int]] = None
@@ -307,6 +310,10 @@ class SharedStagingBuffer:
             dtype=dtype,
             device=device,
         )
+        # Keep the base pointer stable for captured decode graphs. An eager
+        # request outside the proven CPU fast-path capacity gets separate
+        # overflow storage instead of replacing this allocation.
+        self.overflow_buffer: Optional[torch.Tensor] = None
         buffer_size_mb = self.buffer.numel() * self.buffer.element_size() / 1024**2
         logger.info(
             f"[KT] Created shared staging buffer: {buffer_size_mb:.1f} MiB "
@@ -315,10 +322,43 @@ class SharedStagingBuffer:
 
     def get_slice(self, num_tokens: int) -> torch.Tensor:
         """Get a slice of the buffer for the given number of tokens."""
-        assert num_tokens <= self.max_tokens, (
-            f"Batch size {num_tokens} exceeds staging buffer max size {self.max_tokens}"
-        )
-        return self.buffer[:num_tokens]
+        if num_tokens <= self.max_tokens:
+            return self.buffer[:num_tokens]
+        if self.overflow_buffer is None or self.overflow_buffer.shape[0] < num_tokens:
+            previous = (
+                0 if self.overflow_buffer is None else self.overflow_buffer.shape[0]
+            )
+            capacity = max(num_tokens, max(1, previous * 2))
+            self.overflow_buffer = torch.empty(
+                (capacity, self.hidden_size),
+                dtype=self.buffer.dtype,
+                device=self.buffer.device,
+            )
+            logger.warning(
+                "[KT] Grew eager-only staging overflow to %d rows; the "
+                "graph-stable %d-row base buffer remains allocated",
+                capacity,
+                self.max_tokens,
+            )
+        return self.overflow_buffer[:num_tokens]
+
+
+def _kt_staging_buffer_capacity(kt_config: KTConfig, layer: torch.nn.Module) -> int:
+    """Right-size KT staging while retaining every ordinary launch path."""
+    configured = int(kt_config.chunked_prefill_size or 8192)
+
+    # The target uses CPU experts only below this boundary. Larger prefill
+    # batches enter the already prepared full-GPU MXFP4 path. Check the same
+    # storage markers as apply() before relying on that invariant.
+    threshold = int(kt_config.gpu_prefill_token_threshold or 0)
+    full_gpu_supported = (
+        hasattr(layer, "w13_weight")
+        or hasattr(layer, "w13_weight_packed")
+        or getattr(layer, "_v4_tk_path", False)
+    )
+    if threshold > 0 and full_gpu_supported:
+        return min(configured, max(1, threshold - 1))
+    return configured
 
 
 def get_or_create_shared_staging_buffer(
@@ -2419,6 +2459,586 @@ class _Mxfp4LayerwisePrefillManager:
         return result
 
 
+@dataclass
+class _Mxfp4DirectComponentTicket:
+    component: str
+    group_ready: tuple
+    transfer_event: torch.cuda.Event
+    ready_event: torch.cuda.Event
+
+
+@dataclass
+class _Mxfp4PinnedLayerSource:
+    """One native packed34/17 persistent-pinned layer cache slot."""
+
+    index: int
+    w13: torch.Tensor
+    w2: torch.Tensor
+    layer_idx: Optional[int] = None
+
+
+class _Mxfp4DirectLayerwisePrefillManager:
+    """One-prepared MXFP4 pipeline with a bounded persistent-pinned cache.
+
+    kt-kernel remains the sole model-wide packed-weight owner.  A fixed first
+    layer plus two rolling compact host slots remove request-time host
+    registration.  Pinned and device staging preserve the CPU packed34/17
+    records byte-for-byte; a CUDA ingest kernel writes Marlin weights and
+    swizzled E8M0 scales directly from those records.  The final Marlin image
+    is still overwritten in place across layers.
+    """
+
+    EXPERTS_PER_STAGE = 64
+    HOST_CACHE_SLOTS = 3
+
+    def __init__(self, signature: tuple, method, layer: torch.nn.Module):
+        if get_tensor_model_parallel_world_size() != 1:
+            raise RuntimeError(
+                "persistent-pinned MXFP4 Layerwise Prefill requires GPU TP=1"
+            )
+        source = getattr(method, "_mxfp4_direct_source", None)
+        if source is None:
+            raise RuntimeError("MXFP4 direct source was not built during weight loading")
+        if source.get("weight_layout") != "packed34_17_unified_w13":
+            raise RuntimeError(
+                "persistent-pinned MXFP4 ingest requires packed34_17_unified_w13 source"
+            )
+        cpu_tps, experts, hidden, intermediate, group_size = source["metadata"]
+        if cpu_tps != 1:
+            raise RuntimeError(
+                "persistent-pinned MXFP4 Layerwise Prefill currently requires CPU TP=1"
+            )
+        if group_size != 32:
+            raise RuntimeError(f"V4 Marlin requires MXFP4 group_size=32, got {group_size}")
+        from sglang.srt.layers.quantization.v4_marlin_moe import (
+            allocate_v4_mxfp4_marlin,
+        )
+        from sglang.jit_kernel.mxfp4_direct_marlin import (
+            load_mxfp4_direct_marlin_kernel,
+        )
+
+        # Compile/load the CUDA module now, before KV-cache profiling. The
+        # first threshold-qualified request must not perform JIT work or create
+        # persistent CUDA allocations that were invisible to pool sizing.
+        load_mxfp4_direct_marlin_kernel()
+
+        self.signature = signature
+        self.device = next(layer.parameters()).device
+        self.num_experts = experts
+        self.hidden_size = hidden
+        self.intermediate_size = intermediate
+        self.prepared = allocate_v4_mxfp4_marlin(
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            device=self.device,
+        )
+        stage = self.EXPERTS_PER_STAGE
+        packed_projection_bytes = intermediate * hidden // 32 * 17
+        self.packed_projection_bytes = packed_projection_bytes
+        self.stage_packed = {
+            "w13": torch.empty(
+                (2, stage, 2, packed_projection_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            ),
+            "w2": torch.empty(
+                (2, stage, packed_projection_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            ),
+        }
+        self.streams = {
+            component: tuple(torch.cuda.Stream(device=self.device) for _ in range(2))
+            for component in ("w13", "w2")
+        }
+        self.coordination_streams = {
+            component: torch.cuda.Stream(device=self.device)
+            for component in ("w13", "w2")
+        }
+        self.tickets: Dict[int, Dict[str, _Mxfp4DirectComponentTicket]] = {}
+        self.host_slots = tuple(
+            self._allocate_host_slot(index)
+            for index in range(self.HOST_CACHE_SLOTS)
+        )
+        self.first_host_slot = self.host_slots[0]
+        self.rolling_host_slots = self.host_slots[1:]
+        self.host_fill_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="kt-mxfp4-host-prefetch"
+        )
+        self.host_copy_executor = ThreadPoolExecutor(
+            # CPU TP=1 has exactly three canonical packed slabs.  E8M0 is
+            # embedded and therefore requires no model-wide sidecar copy.
+            max_workers=min(3, max(1, int(method.kt_config.cpuinfer_threads))),
+            thread_name_prefix="kt-mxfp4-host-copy",
+        )
+        self.host_futures: Dict[int, Future] = {}
+        self.host_slot_by_layer: Dict[int, _Mxfp4PinnedLayerSource] = {}
+        self.order_positions: Dict[int, int] = {}
+        self.active_order: Tuple[int, ...] = ()
+        self.last_consumed = {"w13": None, "w2": None}
+        self.current_layer_idx = None
+        self.round_active = False
+        self.startup_workspace_capacity = 0
+        self.startup_workspace_nbytes = 0
+        self.startup_complete = False
+
+    @property
+    def registry(self):
+        return _MXFP4_PREFILL_LAYER_REGISTRY.get(self.signature, {})
+
+    @property
+    def layer_order(self):
+        return sorted(self.registry)
+
+    def successor_layer_idx(self, layer_idx: int):
+        layers = self.layer_order
+        position = bisect.bisect_right(layers, layer_idx)
+        return layers[position] if position < len(layers) else None
+
+    def _source(self, layer_idx: int):
+        entry = self.registry.get(layer_idx)
+        if entry is None:
+            raise RuntimeError(f"MXFP4 direct source layer {layer_idx} is not registered")
+        source = getattr(entry[0], "_mxfp4_direct_source", None)
+        if source is None:
+            raise RuntimeError(f"MXFP4 layer {layer_idx} has no packed direct source")
+        return source
+
+    def _allocate_host_slot(
+        self,
+        index: int,
+    ) -> _Mxfp4PinnedLayerSource:
+        shape = (self.num_experts, self.packed_projection_bytes)
+        return _Mxfp4PinnedLayerSource(
+            index=index,
+            w13=torch.empty(
+                (self.num_experts, 2, self.packed_projection_bytes),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=True,
+            ),
+            w2=torch.empty(
+                shape, dtype=torch.uint8, device="cpu", pin_memory=True
+            ),
+        )
+
+    @staticmethod
+    def _memcpy(destination: int, source: int, size: int) -> None:
+        ctypes.memmove(destination, source, size)
+
+    def _gather_packed_component(
+        self,
+        destination: int,
+        sources: Tuple[int, ...],
+        component_bytes: int,
+        destination_stride: Optional[int] = None,
+        destination_offset: int = 0,
+    ) -> None:
+        stride = (
+            component_bytes
+            if destination_stride is None
+            else destination_stride
+        )
+        if sources and all(
+            source == sources[0] + expert * component_bytes
+            for expert, source in enumerate(sources)
+        ) and stride == component_bytes and destination_offset == 0:
+            self._memcpy(
+                destination, sources[0], len(sources) * component_bytes
+            )
+            return
+        for expert, source in enumerate(sources):
+            self._memcpy(
+                destination + expert * stride + destination_offset,
+                source,
+                component_bytes,
+            )
+
+    def _fill_host_slot(
+        self,
+        slot: _Mxfp4PinnedLayerSource,
+        layer_idx: int,
+        wait_events: Tuple[torch.cuda.Event, ...],
+    ) -> None:
+        for event in wait_events:
+            event.synchronize()
+        source = self._source(layer_idx)
+        if source.get("weight_layout") != "packed34_17_unified_w13":
+            raise RuntimeError(
+                f"layer {layer_idx} does not expose packed34/17 records"
+            )
+        pointer_rows = source["pointer_table"].view(self.num_experts, 3).tolist()
+        first, second, down = zip(*pointer_rows)
+        copies = (
+            self.host_copy_executor.submit(
+                self._gather_packed_component,
+                slot.w13.data_ptr(),
+                tuple(first),
+                self.packed_projection_bytes,
+                2 * self.packed_projection_bytes,
+                0,
+            ),
+            self.host_copy_executor.submit(
+                self._gather_packed_component,
+                slot.w13.data_ptr(),
+                tuple(second),
+                self.packed_projection_bytes,
+                2 * self.packed_projection_bytes,
+                self.packed_projection_bytes,
+            ),
+            self.host_copy_executor.submit(
+                self._gather_packed_component,
+                slot.w2.data_ptr(),
+                tuple(down),
+                self.packed_projection_bytes,
+            ),
+        )
+        for copy in copies:
+            copy.result()
+        slot.layer_idx = layer_idx
+
+    def _schedule_host_fill(
+        self,
+        layer_idx: int,
+        slot: _Mxfp4PinnedLayerSource,
+        wait_events: Tuple[torch.cuda.Event, ...] = (),
+    ) -> None:
+        if layer_idx in self.host_futures:
+            return
+        self.host_slot_by_layer[layer_idx] = slot
+        if slot.layer_idx == layer_idx and not wait_events:
+            completed = Future()
+            completed.set_result(None)
+            self.host_futures[layer_idx] = completed
+            return
+        self.host_futures[layer_idx] = self.host_fill_executor.submit(
+            self._fill_host_slot, slot, layer_idx, wait_events
+        )
+
+    def _drain_host_fills(self) -> None:
+        for future in list(self.host_futures.values()):
+            future.result()
+        self.host_futures.clear()
+
+    def _prepare_host_pipeline(self, order: Tuple[int, ...]) -> None:
+        self._drain_host_fills()
+        self.host_slot_by_layer.clear()
+        self.active_order = order
+        self.order_positions = {
+            layer_idx: position for position, layer_idx in enumerate(order)
+        }
+        if not order:
+            return
+        fixed_first = self.layer_order[0]
+        rolling_begin = 0
+        if order[0] == fixed_first:
+            self._schedule_host_fill(fixed_first, self.first_host_slot)
+            rolling_begin = 1
+        for offset, layer_idx in enumerate(
+            order[rolling_begin : rolling_begin + len(self.rolling_host_slots)]
+        ):
+            self._schedule_host_fill(layer_idx, self.rolling_host_slots[offset])
+
+    def _host_source(self, layer_idx: int) -> _Mxfp4PinnedLayerSource:
+        future = self.host_futures.get(layer_idx)
+        if future is None:
+            raise RuntimeError(f"no pinned MXFP4 cache fill scheduled for layer {layer_idx}")
+        future.result()
+        return self.host_slot_by_layer[layer_idx]
+
+    def _maybe_schedule_refill(self, layer_idx: int) -> None:
+        layer_tickets = self.tickets.get(layer_idx, {})
+        if "w13" not in layer_tickets or "w2" not in layer_tickets:
+            return
+        position = self.order_positions.get(layer_idx)
+        source_slot = self.host_slot_by_layer[layer_idx]
+        if source_slot is self.first_host_slot:
+            return
+        distance = len(self.rolling_host_slots)
+        if position is None or position + distance >= len(self.active_order):
+            return
+        successor = self.active_order[position + distance]
+        self._schedule_host_fill(
+            successor,
+            source_slot,
+            (
+                layer_tickets["w13"].transfer_event,
+                layer_tickets["w2"].transfer_event,
+            ),
+        )
+
+    def _enqueue_component(
+        self,
+        layer_idx: int,
+        component: str,
+        consumed_event: Optional[torch.cuda.Event],
+    ) -> _Mxfp4DirectComponentTicket:
+        existing = self.tickets.setdefault(layer_idx, {}).get(component)
+        if existing is not None:
+            return existing
+        source = self._host_source(layer_idx)
+        component_id = 0 if component == "w13" else 1
+        output_weight = getattr(self.prepared, component)
+        output_scale = getattr(self.prepared, f"{component}_scale")
+        group_events = []
+        transfer_events = []
+        from sglang.jit_kernel.mxfp4_direct_marlin import (
+            repack_packed_fused_scale,
+        )
+
+        for group_index, expert_begin in enumerate(
+            range(0, self.num_experts, self.EXPERTS_PER_STAGE)
+        ):
+            expert_end = min(
+                self.num_experts, expert_begin + self.EXPERTS_PER_STAGE
+            )
+            count = expert_end - expert_begin
+            slot = group_index & 1
+            stream = self.streams[component][slot]
+            with torch.cuda.stream(stream):
+                if component == "w13":
+                    stage_first = self.stage_packed["w13"][slot, :count]
+                    stage_first.copy_(
+                        source.w13[expert_begin:expert_end], non_blocking=True
+                    )
+                    # The fused kernel addresses both adjacent W13 halves
+                    # through stage_first. The second ABI tensor is unused.
+                    stage_second = stage_first
+                else:
+                    stage_first = self.stage_packed["w2"][slot, :count]
+                    stage_first.copy_(
+                        source.w2[expert_begin:expert_end], non_blocking=True
+                    )
+                    # The W2 CUDA path ignores the second tensor.  Reusing the
+                    # first view keeps one compact ABI without allocating a
+                    # dummy staging image.
+                    stage_second = stage_first
+                transferred = torch.cuda.Event()
+                transferred.record(stream)
+                transfer_events.append(transferred)
+                operation = {
+                    "stage_first": stage_first,
+                    "stage_second": stage_second,
+                    "out_weight": output_weight[expert_begin:expert_end],
+                    "out_scale": output_scale[expert_begin:expert_end],
+                    "component": component_id,
+                    "hidden_size": self.hidden_size,
+                    "intermediate_size": self.intermediate_size,
+                }
+                # H2D writes only the packed ring and can overlap the previous
+                # layer's Marlin readers.  Only final in-place ingest waits for
+                # the corresponding prepared-component fence.
+                if consumed_event is not None:
+                    stream.wait_event(consumed_event)
+                repack_packed_fused_scale(**operation)
+                ready = torch.cuda.Event()
+                ready.record(stream)
+                group_events.append(ready)
+        coordination = self.coordination_streams[component]
+        with torch.cuda.stream(coordination):
+            for transferred in transfer_events[-2:]:
+                coordination.wait_event(transferred)
+            transfer_ready = torch.cuda.Event()
+            transfer_ready.record(coordination)
+            for ready in group_events[-2:]:
+                coordination.wait_event(ready)
+            final_ready = torch.cuda.Event()
+            final_ready.record(coordination)
+        ticket = _Mxfp4DirectComponentTicket(
+            component=component,
+            group_ready=tuple(group_events),
+            transfer_event=transfer_ready,
+            ready_event=final_ready,
+        )
+        self.tickets[layer_idx][component] = ticket
+        self._maybe_schedule_refill(layer_idx)
+        return ticket
+
+    def _prime(self, layer_idx: int) -> None:
+        self._enqueue_component(layer_idx, "w13", self.last_consumed["w13"])
+        self._enqueue_component(layer_idx, "w2", self.last_consumed["w2"])
+
+    def warmup_at_startup(
+        self,
+        method,
+        layer: torch.nn.Module,
+        *,
+        stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        """Launch direct ingest and the complete Marlin MoE before KV sizing."""
+        layer_idx = method.kt_config.layer_idx
+        configured_chunk = int(method.kt_config.chunked_prefill_size or 0)
+        configured_batch = int(method.kt_config.max_prefill_tokens or 0)
+        configured_threshold = int(method.gpu_prefill_token_threshold or 0)
+        # x.shape[0] is the aggregate scheduler batch, not necessarily one
+        # request's chunk.  Reserving only chunked_prefill_size can therefore
+        # allocate a second workspace on the first multi-request long prefill.
+        workspace_capacity = max(
+            configured_chunk,
+            configured_batch,
+            configured_threshold,
+        )
+        workspace_capacity = max(1, workspace_capacity)
+        runner_config = layer.moe_runner_config
+        topk = int(runner_config.top_k or 1)
+        routed_scale = runner_config.routed_scaling_factor or 1.0
+
+        if method.tp_rank == 0:
+            logger.info(
+                "KT MXFP4 startup warmup: compiling and launching direct "
+                "ingest + Marlin MoE (layer=%d, workspace-capacity=%d, "
+                "runtime-M=dynamic, topk=%d)",
+                layer_idx,
+                workspace_capacity,
+                topk,
+            )
+        started = time.perf_counter()
+        self._prepare_host_pipeline((layer_idx,))
+        self._prime(layer_idx)
+        tickets = self.tickets[layer_idx]
+        from sglang.srt.layers.quantization.v4_marlin_moe import (
+            warmup_v4_marlin_moe,
+        )
+
+        result = warmup_v4_marlin_moe(
+            prepared=self.prepared,
+            num_tokens=workspace_capacity,
+            topk=topk,
+            routed_scaling_factor=routed_scale,
+            swiglu_limit=runner_config.swiglu_limit,
+            w13_ready=tickets["w13"].ready_event,
+            w2_ready=tickets["w2"].ready_event,
+            stream=stream,
+        )
+        # The prepared image still contains the warmed first layer and its
+        # tickets stay reusable by the first request.  Publish warmup readers
+        # so any later overwrite remains correctly fenced.
+        self.last_consumed["w13"] = result.w13_consumed
+        self.last_consumed["w2"] = result.w2_consumed
+        self.startup_workspace_capacity = workspace_capacity
+        self.startup_workspace_nbytes = result.workspace_nbytes
+        self._drain_host_fills()
+        self.tickets.clear()
+        # Touch both rolling slots and every host-copy worker at startup.  The
+        # fixed first layer remains cached, so the first real request performs
+        # neither JIT compilation nor an unhideable first-layer host gather.
+        self._prepare_host_pipeline(tuple(self.layer_order[: self.HOST_CACHE_SLOTS]))
+        self._drain_host_fills()
+        self.startup_complete = True
+        if method.tp_rank == 0:
+            logger.info(
+                "KT MXFP4 startup warmup complete in %.2f s "
+                "(persistent Marlin workspace=%.2f GiB, supports M<=%d)",
+                time.perf_counter() - started,
+                result.workspace_nbytes / 1024**3,
+                workspace_capacity,
+            )
+
+    def abort_round(self) -> None:
+        # No raw/prepared aliases are exposed to decode.  Reset sequencing only;
+        # stream/event dependencies continue to protect any already-enqueued DMA.
+        self.current_layer_idx = None
+        self.round_active = False
+        # Prefetched component tickets describe the contents of the single
+        # prepared image.  Once a round is abandoned they must not be reused;
+        # already-enqueued CUDA work remains safely ordered on its streams.
+        self.tickets.clear()
+
+    def apply(self, method, layer, dispatch_output):
+        if not self.startup_complete:
+            raise RuntimeError(
+                "MXFP4 persistent-pinned manager reached runtime before startup warmup"
+            )
+        layer_idx = method.kt_config.layer_idx
+        runtime_tokens = int(dispatch_output.hidden_states.shape[0])
+        if runtime_tokens > self.startup_workspace_capacity:
+            raise RuntimeError(
+                "MXFP4 Layerwise Prefill batch exceeds startup-reserved capacity: "
+                f"M={runtime_tokens}, capacity={self.startup_workspace_capacity}. "
+                "The scheduler limits and KT startup capacity are inconsistent; "
+                "refusing a lazy runtime workspace allocation."
+            )
+        layer_order = self.layer_order
+        if not layer_order:
+            raise RuntimeError("MXFP4 Layerwise Prefill registry is empty")
+        if layer_idx == layer_order[0]:
+            self._prepare_host_pipeline(tuple(layer_order))
+            self.tickets.clear()
+            self.current_layer_idx = None
+            self.round_active = True
+            self._prime(layer_idx)
+        elif not self.round_active:
+            raise RuntimeError(
+                f"MXFP4 Layerwise Prefill started out of order at layer {layer_idx}"
+            )
+        elif self.current_layer_idx is not None:
+            expected = self.successor_layer_idx(self.current_layer_idx)
+            if layer_idx != expected:
+                raise RuntimeError(
+                    "MXFP4 Layerwise Prefill layer order changed: "
+                    f"expected {expected}, got {layer_idx}"
+                )
+        if layer_idx not in self.tickets:
+            self._prime(layer_idx)
+        layer_tickets = self.tickets[layer_idx]
+        if "w13" not in layer_tickets or "w2" not in layer_tickets:
+            raise RuntimeError(f"MXFP4 layer {layer_idx} was only partially prefetched")
+
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+        from sglang.srt.layers.moe.topk import TopKOutputChecker
+        from sglang.srt.layers.quantization.v4_marlin_moe import (
+            begin_v4_marlin_moe,
+            finish_v4_marlin_moe,
+        )
+
+        topk_output = dispatch_output.topk_output
+        if not (
+            TopKOutputChecker.format_is_standard(topk_output)
+            or TopKOutputChecker.format_is_hash(topk_output)
+        ):
+            raise NotImplementedError(
+                f"direct MXFP4 Marlin: unsupported topk format {topk_output.format}"
+            )
+        runner_config = layer.moe_runner_config
+        routed_scale = runner_config.routed_scaling_factor or 1.0
+        context = begin_v4_marlin_moe(
+            hidden_states=dispatch_output.hidden_states,
+            prepared=self.prepared,
+            topk_weights=topk_output.topk_weights,
+            topk_ids=topk_output.topk_ids,
+            routed_scaling_factor=routed_scale,
+            swiglu_limit=runner_config.swiglu_limit,
+            w13_ready=layer_tickets["w13"].ready_event,
+        )
+        self.last_consumed["w13"] = context.w13_consumed
+        successor = self.successor_layer_idx(layer_idx)
+        if successor is not None:
+            self._enqueue_component(successor, "w13", context.w13_consumed)
+
+        output, w2_consumed = finish_v4_marlin_moe(
+            context, w2_ready=layer_tickets["w2"].ready_event
+        )
+        self.last_consumed["w2"] = w2_consumed
+        if successor is not None:
+            self._enqueue_component(successor, "w2", w2_consumed)
+        self.current_layer_idx = layer_idx
+        if successor is None:
+            self.round_active = False
+        # The ticket no longer owns useful state once both consumed fences have
+        # been published.  Its events remain alive through CUDA dependencies.
+        self.tickets.pop(layer_idx, None)
+        from sglang.srt.environ import envs as _envs
+
+        if _envs.SGLANG_DSV4_2604_SUBMODE.get() == "2604B":
+            from sglang.srt.debug_utils.deepseek_v4_debug_utils import (
+                deepseek_v4_moe_code_path_checker,
+            )
+
+            deepseek_v4_moe_code_path_checker.observed += 1
+        return StandardCombineInput(hidden_states=output)
+
+
 def _mxfp4_pipeline_signature(method, layer: torch.nn.Module) -> tuple:
     device = next(layer.parameters()).device
     return (
@@ -2443,92 +3063,29 @@ def _mxfp4_pipeline_backend_supported(method, layer: torch.nn.Module) -> bool:
     if method.gpu_method.__class__.__name__ != "DeepSeekMxfp4MoEMethod":
         return False
     # Respect both diagnostic overrides.  The default capability-driven path
-    # uses the prepared Marlin backend on Ada and Blackwell consumer GPUs.
+    # uses the prepared Marlin backend on Ampere, Ada and Blackwell consumer
+    # GPUs.  SM86 is served only by the direct one-prepared implementation.
     if os.environ.get("SGLANG_V4_USE_TRITON_KERNELS") in ("0", "1"):
         return False
     device = next(layer.parameters()).device
-    return torch.cuda.get_device_capability(device) in ((8, 9), (12, 0))
+    return torch.cuda.get_device_capability(device) in ((8, 6), (8, 9), (12, 0))
+
+
+def _mxfp4_direct_runtime_supported(method, layer: torch.nn.Module) -> bool:
+    source = getattr(method, "_mxfp4_direct_source", None)
+    return (
+        source is not None
+        and source.get("weight_layout") == "packed34_17_unified_w13"
+        and _mxfp4_pipeline_backend_supported(method, layer)
+        and get_tensor_model_parallel_world_size() == 1
+    )
 
 
 def _mxfp4_pipeline_runtime_supported(method, layer: torch.nn.Module) -> bool:
-    return (
+    return _mxfp4_direct_runtime_supported(method, layer) or (
         _mxfp4_pipeline_backend_supported(method, layer)
-        and all(
-            hasattr(layer, name) for name in _Mxfp4PrefillSlot.RAW_NAMES
-        )
+        and all(hasattr(layer, name) for name in _Mxfp4PrefillSlot.RAW_NAMES)
     )
-
-
-def _mxfp4_raw_slot_storage_nbytes(
-    *, num_experts: int, hidden_size: int, intermediate_size: int
-) -> int:
-    """Return the bytes in one full-expert raw MXFP4 slot.
-
-    This mirrors ``DeepSeekMxfp4MoEMethod.create_weights`` without creating
-    any tensors.  The resulting value is used only to limit KV-cache sizing;
-    the actual full-expert slot remains lazy.
-    """
-    int8_size = torch.tensor([], dtype=torch.int8).element_size()
-    float32_size = torch.tensor([], dtype=torch.float32).element_size()
-    return (
-        num_experts * (2 * intermediate_size) * (hidden_size // 2) * int8_size
-        + num_experts * hidden_size * (intermediate_size // 2) * int8_size
-        + num_experts
-        * (2 * intermediate_size)
-        * (hidden_size // 32)
-        * float32_size
-        + num_experts
-        * hidden_size
-        * (intermediate_size // 32)
-        * float32_size
-    )
-
-
-def get_mxfp4_layerwise_prefill_reservation_bytes() -> int:
-    """Return the unallocated MXFP4 slot capacity needed after a long request.
-
-    KV-cache profiling normally consumes all currently free VRAM.  With
-    layerwise slots allocated lazily, that would leave no capacity when the
-    first threshold-qualified request arrives.  Account for two raw and two
-    prepared slots here, but do not materialize them until that request.
-    """
-    total_bytes = 0
-    for signature, registry in _MXFP4_PREFILL_LAYER_REGISTRY.items():
-        if (
-            not registry
-            or signature in _MXFP4_LAYERWISE_MANAGERS
-            or signature in _MXFP4_LAYERWISE_DISABLED_REASONS
-        ):
-            continue
-
-        first_layer_idx = min(registry)
-        method, layer = registry[first_layer_idx]
-        if not _mxfp4_pipeline_runtime_supported(method, layer):
-            continue
-
-        init_args = getattr(method, "_full_init_args", None)
-        num_experts = getattr(method, "global_num_experts", None)
-        if init_args is None or num_experts is None:
-            continue
-        hidden_size, intermediate_size, _ = init_args
-
-        from sglang.srt.layers.quantization.v4_marlin_moe import (
-            get_v4_mxfp4_marlin_storage_nbytes,
-        )
-
-        raw_slot_bytes = _mxfp4_raw_slot_storage_nbytes(
-            num_experts=num_experts,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-        )
-        prepared_slot_bytes = get_v4_mxfp4_marlin_storage_nbytes(
-            num_experts=num_experts,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-        )
-        total_bytes += 2 * (raw_slot_bytes + prepared_slot_bytes)
-
-    return total_bytes
 
 
 def _register_mxfp4_prefill_layer(method, layer: torch.nn.Module) -> None:
@@ -2616,7 +3173,12 @@ def _allocate_mxfp4_slot_storage(context: SharedFullContext):
     return slot1_raw, slot_marlin_prepared
 
 
-def _initialize_mxfp4_layerwise_pipeline(method, layer: torch.nn.Module) -> None:
+def _initialize_mxfp4_layerwise_pipeline(
+    method,
+    layer: torch.nn.Module,
+    *,
+    warmup_stream: Optional[torch.cuda.Stream] = None,
+) -> None:
     global _SHARED_FULL_CONTEXT
 
     if not _mxfp4_pipeline_backend_supported(method, layer):
@@ -2628,6 +3190,113 @@ def _initialize_mxfp4_layerwise_pipeline(method, layer: torch.nn.Module) -> None
     if signature in _MXFP4_LAYERWISE_MANAGERS:
         return
     if signature in _MXFP4_LAYERWISE_DISABLED_REASONS:
+        return
+
+    if _mxfp4_direct_runtime_supported(method, layer):
+        direct_init_started = time.perf_counter()
+        direct_device = next(layer.parameters()).device
+        allocated_before = torch.cuda.memory_allocated(direct_device)
+        reserved_before = torch.cuda.memory_reserved(direct_device)
+        free_before, _ = torch.cuda.mem_get_info(direct_device)
+        if method.tp_rank == 0:
+            logger.info(
+                "KT MXFP4 startup initialization begins before KV-cache "
+                "profiling; first-time CUDA compilation may take several minutes"
+            )
+
+        def build_and_warm_direct_manager():
+            manager = _Mxfp4DirectLayerwisePrefillManager(
+                signature, method, layer
+            )
+            manager.warmup_at_startup(method, layer, stream=warmup_stream)
+            return manager
+
+        manager, manager_failure = _try_mxfp4_initialization(
+            build_and_warm_direct_manager
+        )
+        if not _all_tp_ranks_succeeded(manager_failure is None):
+            manager = None
+            fatal_error = _any_tp_rank_true(
+                manager_failure is not None and manager_failure[0] == "fatal"
+            )
+            if fatal_error:
+                message = "MXFP4 persistent-pinned manager initialization failed"
+                if manager_failure is not None:
+                    message = f"{message}: {manager_failure[1]}"
+                raise RuntimeError(message)
+            _disable_mxfp4_layerwise_pipeline(
+                signature, "single-prepared persistent-pinned manager allocation failed"
+            )
+            return
+        _MXFP4_LAYERWISE_MANAGERS[signature] = manager
+        if method.tp_rank == 0:
+            prepared_bytes = sum(
+                tensor.numel() * tensor.element_size()
+                for tensor in (
+                    manager.prepared.w13,
+                    manager.prepared.w13_scale,
+                    manager.prepared.w2,
+                    manager.prepared.w2_scale,
+                )
+            )
+            staging_bytes = sum(
+                tensor.numel() * tensor.element_size()
+                for tensor in manager.stage_packed.values()
+            )
+            pinned_cache_bytes = sum(
+                tensor.numel() * tensor.element_size()
+                for slot in manager.host_slots
+                for tensor in (
+                    slot.w13,
+                    slot.w2,
+                )
+            )
+            packed_groups = (
+                len(manager.registry)
+                * manager.num_experts
+                * 3
+                * manager.hidden_size
+                * manager.intermediate_size
+                // 32
+            )
+            cpu_packed_weight_bytes = packed_groups * 17
+            # Previous packed-logical implementation physically retained
+            # 16-byte weight + FP32 scale + E8M0 (21 B/group), then added one
+            # detached E8M0 sidecar byte for Layerwise Prefill.
+            host_bytes_saved = packed_groups * (22 - 17)
+            torch.cuda.synchronize(manager.device)
+            allocated_after = torch.cuda.memory_allocated(manager.device)
+            reserved_after = torch.cuda.memory_reserved(manager.device)
+            free_after, _ = torch.cuda.mem_get_info(manager.device)
+            persistent_gpu_bytes = (
+                prepared_bytes
+                + staging_bytes
+                + manager.startup_workspace_nbytes
+            )
+            logger.info(
+                "KT MXFP4 persistent_pinned_packed34_17_single_prepared initialized on %s "
+                "(prepared=%.4f GiB, packed-stage=%.4f GiB, "
+                "weight-path=%.4f GiB, Marlin-workspace=%.4f GiB, "
+                "persistent-GPU-total=%.4f GiB, pinned-host-cache=%.4f GiB, "
+                "all-layer-E8M0-sidecars=0.0000 GiB, "
+                "CPU-packed-model=%.4f GiB, host-saved-vs-old=%.4f GiB, "
+                "allocator-allocated-delta=%+.4f GiB, "
+                "allocator-reserved-delta=%+.4f GiB, "
+                "driver-used-delta=%+.4f GiB, startup-total=%.2f s)",
+                manager.device,
+                prepared_bytes / 1024**3,
+                staging_bytes / 1024**3,
+                (prepared_bytes + staging_bytes) / 1024**3,
+                manager.startup_workspace_nbytes / 1024**3,
+                persistent_gpu_bytes / 1024**3,
+                pinned_cache_bytes / 1024**3,
+                cpu_packed_weight_bytes / 1024**3,
+                host_bytes_saved / 1024**3,
+                (allocated_after - allocated_before) / 1024**3,
+                (reserved_after - reserved_before) / 1024**3,
+                (free_before - free_after) / 1024**3,
+                time.perf_counter() - direct_init_started,
+            )
         return
 
     context, context_failure = _try_mxfp4_initialization(
@@ -2728,7 +3397,7 @@ def _initialize_mxfp4_layerwise_pipeline(method, layer: torch.nn.Module) -> None
             )
         )
         logger.info(
-            "KT MXFP4 layerwise prefill lazily initialized two raw + two Marlin "
+            "KT MXFP4 layerwise prefill initialized two raw + two Marlin "
             "prepared full-layer slots on %s (raw=%.2f GiB, "
             "prepared=%.2f GiB, total=%.2f GiB)",
             manager.device,
@@ -2741,13 +3410,11 @@ def _initialize_mxfp4_layerwise_pipeline(method, layer: torch.nn.Module) -> None
 def _get_or_initialize_mxfp4_layerwise_manager(
     method, layer: torch.nn.Module
 ) -> Optional[_Mxfp4LayerwisePrefillManager]:
-    """Return the persistent manager, allocating its slots on first use.
+    """Return the persistent manager, initializing it explicitly if absent.
 
-    This function is called only from a threshold-qualified prefill forward.
-    Each TP rank executes it before the manager enters its transport
-    collectives, and `_initialize_mxfp4_layerwise_pipeline` keeps allocation
-    failures consistent across ranks.  An OOM records a disabled reason and
-    returns ``None`` so the triggering request can use hybrid CPU/GPU MoE.
+    Runtime forwarding no longer calls this function: startup materializes all
+    managers before KV-cache profiling. It remains a narrow helper for tests
+    and explicit initialization callers.
     """
 
     signature = getattr(method, "_mxfp4_pipeline_signature", None)
@@ -2761,6 +3428,42 @@ def _get_or_initialize_mxfp4_layerwise_manager(
 
     _initialize_mxfp4_layerwise_pipeline(method, layer)
     return _MXFP4_LAYERWISE_MANAGERS.get(signature)
+
+
+def initialize_mxfp4_layerwise_prefill_at_startup(
+    *, warmup_stream: Optional[torch.cuda.Stream] = None
+) -> int:
+    """Materialize all registered MXFP4 Layerwise managers before KV pools.
+
+    Model construction registers every layer and weight post-processing builds
+    the direct host sources. Calling this after model loading compiles and
+    launches the direct-ingest and Marlin compute kernels, then leaves the
+    prepared image, staging tensors, streams and prefill workspace visible to
+    the subsequent GPU-memory profiler. Allocation OOM keeps the existing
+    persistent-disable/fallback behavior; fatal initialization errors surface
+    during startup instead of killing the first long request.
+    """
+
+    initialized_before = len(_MXFP4_LAYERWISE_MANAGERS)
+    for signature, registry in list(_MXFP4_PREFILL_LAYER_REGISTRY.items()):
+        if (
+            not registry
+            or signature in _MXFP4_LAYERWISE_MANAGERS
+            or signature in _MXFP4_LAYERWISE_DISABLED_REASONS
+        ):
+            continue
+        first_layer_idx = min(registry)
+        method, layer = registry[first_layer_idx]
+        if warmup_stream is None:
+            _initialize_mxfp4_layerwise_pipeline(method, layer)
+        else:
+            _initialize_mxfp4_layerwise_pipeline(
+                method, layer, warmup_stream=warmup_stream
+            )
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    return len(_MXFP4_LAYERWISE_MANAGERS) - initialized_before
 
 
 def generate_front_loading_masks(
@@ -3194,6 +3897,7 @@ def create_kt_config_from_server_args(
         numa_nodes=server_args.kt_numa_nodes,
         weight_path=server_args.kt_weight_path,
         chunked_prefill_size=server_args.chunked_prefill_size,
+        max_prefill_tokens=server_args.max_prefill_tokens,
         method=server_args.kt_method,
         max_deferred_experts_per_token=server_args.kt_max_deferred_experts_per_token,
         num_layers=num_layers,
@@ -3653,6 +4357,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             self._sync_done_event = torch.cuda.Event()
 
             # Get or create shared staging buffer (shared across all MoE layers to save GPU memory)
+            self._staging_buffer_max_size = _kt_staging_buffer_capacity(
+                self.kt_config,
+                layer,
+            )
             self._shared_staging_buffer = get_or_create_shared_staging_buffer(
                 max_tokens=self._staging_buffer_max_size,
                 hidden_size=hidden_size,
@@ -3727,6 +4435,17 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                     swiglu_alpha=_kt_swiglu_alpha,
                     method=self.kt_config.method,
                     max_deferred_experts_per_token=layer_max_deferred,
+                    # Allocate/registerable CPU slabs only for MXFP4
+                    # Layerwise Prefill.  SFT and every other inference path
+                    # retain their original constructor and allocations.
+                    layerwise_prefill_export=(
+                        (self.kt_config.method or "").upper() == "MXFP4"
+                        and self.gpu_prefill_token_threshold > 0
+                        and get_tensor_model_parallel_world_size() == 1
+                        and torch.cuda.is_available()
+                        and torch.cuda.get_device_capability(target_device)
+                        in ((8, 6), (8, 9), (12, 0))
+                    ),
                 )
 
         # Registration happens during model construction, not on the first
@@ -3767,6 +4486,17 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                     layer.num_experts, dtype=torch.int64, device="cpu"
                 )
             self.wrapper.load_weights(physical_to_logical_map_cpu)
+            if (
+                (self.kt_config.method or "").upper() == "MXFP4"
+                and self.gpu_prefill_token_threshold > 0
+                and getattr(self.wrapper, "layerwise_prefill_export", False)
+            ):
+                # This stores only packed-owner pointers and shape metadata.
+                # Weight and native E8M0 bytes remain solely in kt-kernel's
+                # physical packed17 BufferB image.
+                self._mxfp4_direct_source = (
+                    self.wrapper.build_mxfp4_layerwise_source()
+                )
             if self.kt_expert_lora_enabled:
                 if self.kt_expert_lora_weights is None:
                     raise RuntimeError(
@@ -4018,12 +4748,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             or hasattr(layer, "w13_weight_packed")
             or getattr(layer, "_v4_tk_path", False)
         )
+        _mxfp4_requested = _mxfp4_pipeline_requested(self)
         _full_gpu_gate = (
             self.gpu_prefill_token_threshold > 0
             and num_tokens >= self.gpu_prefill_token_threshold
             and _full_gpu_fallback_supported
         )
-        _mxfp4_requested = _mxfp4_pipeline_requested(self)
         _mxfp4_signature = getattr(self, "_mxfp4_pipeline_signature", None)
         _mxfp4_manager = (
             _MXFP4_LAYERWISE_MANAGERS.get(_mxfp4_signature)
@@ -4039,28 +4769,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         if _mxfp4_manager is not None and not _full_gpu_gate:
             _mxfp4_manager.abort_round()
 
-        # Allocate the persistent full-layer slots only when a request actually
-        # enters the MXFP4 layerwise path.  Startup reserves only their
-        # KV-cache budget, not the tensors themselves; an allocation OOM still
-        # records a disabled reason and this same request falls through to the
-        # existing hybrid CPU/GPU path below.
-        if (
-            _full_gpu_gate
-            and _mxfp4_requested
-            and not _mxfp4_disabled_after_oom
-            and _mxfp4_manager is None
-            and _mxfp4_pipeline_runtime_supported(self, layer)
-        ):
-            _mxfp4_manager = _get_or_initialize_mxfp4_layerwise_manager(
-                self, layer
-            )
-            _mxfp4_signature = getattr(self, "_mxfp4_pipeline_signature", None)
-            _mxfp4_disabled_after_oom = (
-                _mxfp4_signature in _MXFP4_LAYERWISE_DISABLED_REASONS
-                if _mxfp4_signature is not None
-                else False
-            )
-
         if _full_gpu_gate and not (
             _mxfp4_requested and _mxfp4_disabled_after_oom
         ):
@@ -4068,7 +4776,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 if _mxfp4_manager is None:
                     raise RuntimeError(
                         "MXFP4 layerwise prefill is supported but was not "
-                        "initialized during lazy slot allocation"
+                        "initialized before KV-cache profiling"
                     )
                 return _mxfp4_manager.apply(self, layer, dispatch_output)
 

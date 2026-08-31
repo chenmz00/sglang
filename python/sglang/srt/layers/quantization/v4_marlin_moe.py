@@ -24,6 +24,7 @@ from sglang.jit_kernel.moe_wna16_marlin import moe_wna16_marlin_gemm
 V4_FP4_GROUP_SIZE = 32
 _MARLIN_TILE = 16
 _MAX_THREAD_N = 256
+_MOE_BLOCK_SIZES = (8, 16, 32, 48, 64)
 
 
 @dataclass
@@ -35,6 +36,31 @@ class V4MarlinPreparedWeights:
     hidden_size: int
     intermediate_size: int
     num_experts: int
+
+
+@dataclass
+class V4MarlinSplitContext:
+    hidden_states: torch.Tensor
+    prepared: V4MarlinPreparedWeights
+    workspace: object
+    routing_weights: torch.Tensor
+    m: int
+    k: int
+    n: int
+    topk: int
+    routed_rows: int
+    routed_scaling_factor: float
+    w13_consumed: torch.cuda.Event
+    activation_ready: torch.cuda.Event
+
+
+@dataclass
+class V4MarlinWarmupResult:
+    """Persistent state and consumption fences produced by startup warmup."""
+
+    w13_consumed: torch.cuda.Event
+    w2_consumed: torch.cuda.Event
+    workspace_nbytes: int
 
 
 @triton.jit
@@ -244,7 +270,7 @@ def prepare_v4_mxfp4_marlin(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total"])
 def _sanitize_topk_kernel(
     ids_in, weights_in, ids_out, weights_out, total, experts, BLOCK: tl.constexpr
 ):
@@ -257,7 +283,7 @@ def _sanitize_topk_kernel(
     tl.store(weights_out + offsets, tl.where(valid, weights, 0.0), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total"])
 def _swiglu_kernel(
     inp, out, total, n, limit, HAS_LIMIT: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -274,7 +300,7 @@ def _swiglu_kernel(
     tl.store(out + offsets, value, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m"])
 def _topk_reduce_kernel(
     inp, out, m, k, routed_scale, TOPK: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -293,7 +319,7 @@ def _topk_reduce_kernel(
 
 def _select_block_size(m: int, topk: int, experts: int) -> int:
     average = m * topk / max(experts, 1)
-    for block in (8, 16, 32, 48, 64):
+    for block in _MOE_BLOCK_SIZES:
         if average / block < 0.9:
             return block
     return 64
@@ -331,10 +357,14 @@ def _get_workspace(
     hidden_states: torch.Tensor,
     weights: V4MarlinPreparedWeights,
     topk: int,
+    capacity_m_hint: Optional[int] = None,
 ) -> _V4MarlinWorkspace:
     m = hidden_states.shape[0]
-    capacity_m = max(1, triton.next_power_of_2(m))
-    block = _select_block_size(capacity_m, topk, weights.num_experts)
+    if capacity_m_hint is not None and capacity_m_hint < m:
+        raise ValueError(
+            f"workspace capacity hint {capacity_m_hint} is smaller than M={m}"
+        )
+    block = _select_block_size(m, topk, weights.num_experts)
     stream_id = torch.cuda.current_stream(hidden_states.device).cuda_stream
     key = (
         hidden_states.device.index,
@@ -344,26 +374,61 @@ def _get_workspace(
         weights.intermediate_size,
         weights.num_experts,
         topk,
-        capacity_m,
-        block,
     )
     cached = _WORKSPACES.get(key)
-    if cached is not None:
+    required_capacity = m if capacity_m_hint is None else capacity_m_hint
+    if cached is not None and cached.capacity_m >= required_capacity:
+        # Capacity is independent of runtime M.  The routing block remains a
+        # runtime choice so short and long prefills share one resident image
+        # without giving up the block size appropriate for their actual M.
+        cached.block_size = block
         return cached
 
+    # Startup knows the scheduler's exact hard maximum. Honor that hint instead
+    # of rounding 6144 to 8192 and retaining unreachable activation rows.
+    capacity_m = max(
+        1,
+        triton.next_power_of_2(m)
+        if capacity_m_hint is None
+        else capacity_m_hint,
+    )
     device = hidden_states.device
     k = weights.hidden_size
     n = weights.intermediate_size
-    routed = _routing_capacity(capacity_m, topk, weights.num_experts, block)
-    route_blocks = triton.cdiv(routed, block)
+    routed_by_block = {
+        candidate: _routing_capacity(
+            capacity_m, topk, weights.num_experts, candidate
+        )
+        for candidate in _MOE_BLOCK_SIZES
+    }
+    # One capacity allocation supports every runtime routing block.  Padding
+    # storage is largest for block 64, while expert-id storage is generally
+    # largest for the smaller blocks.
+    routed = max(routed_by_block.values())
+    route_blocks = max(
+        triton.cdiv(routed_for_block, candidate)
+        for candidate, routed_for_block in routed_by_block.items()
+    )
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    locks_size = max(1, min((max(2 * n, k) // 64) * route_blocks, sms * 4))
-    c_tmp_first = min(2 * n * routed, sms * 4 * block * _MAX_THREAD_N)
-    c_tmp_second = min(k * routed, sms * 4 * block * _MAX_THREAD_N)
-    if block == 8:
-        c_tmp_first *= 2
-        c_tmp_second *= 2
-    c_tmp_size = max(1, c_tmp_first, c_tmp_second)
+    # The same max-capacity sorted_ids tensor is passed for every runtime
+    # block.  Marlin derives its minimum lock count from that tensor's full
+    # length, so provision the kernel's global upper bound.  This is only
+    # 4 * SM int32 values (1.3 KiB on RTX 3090).
+    locks_size = max(1, sms * 4)
+    c_tmp_size = 1
+    for candidate, routed_for_block in routed_by_block.items():
+        c_tmp_first = min(
+            2 * n * routed_for_block,
+            sms * 4 * candidate * _MAX_THREAD_N,
+        )
+        c_tmp_second = min(
+            k * routed_for_block,
+            sms * 4 * candidate * _MAX_THREAD_N,
+        )
+        if candidate == 8:
+            c_tmp_first *= 2
+            c_tmp_second *= 2
+        c_tmp_size = max(c_tmp_size, c_tmp_first, c_tmp_second)
     routed_rows = capacity_m * topk
 
     cached = _V4MarlinWorkspace(
@@ -530,3 +595,273 @@ def apply_v4_marlin_moe(
         BLOCK=256,
     )
     return output
+
+
+def begin_v4_marlin_moe(
+    *,
+    hidden_states: torch.Tensor,
+    prepared: V4MarlinPreparedWeights,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    routed_scaling_factor: float = 1.0,
+    swiglu_limit: Optional[float] = None,
+    w13_ready: Optional[torch.cuda.Event] = None,
+    workspace_capacity: Optional[int] = None,
+) -> V4MarlinSplitContext:
+    """Run routing, w13 and SwiGLU, publishing the last w13 reader."""
+    if hidden_states.dtype != torch.bfloat16:
+        raise TypeError(f"V4 Marlin requires BF16 activations, got {hidden_states.dtype}")
+    if not hidden_states.is_contiguous():
+        hidden_states = hidden_states.contiguous()
+    m, k = hidden_states.shape
+    if m <= 0 or k != prepared.hidden_size:
+        raise ValueError("invalid split-phase V4 Marlin activation shape")
+    if topk_ids.ndim != 2 or topk_weights.shape != topk_ids.shape:
+        raise ValueError("topk ids/weights must have the same rank-two shape")
+    stream = torch.cuda.current_stream(hidden_states.device)
+    if w13_ready is not None:
+        stream.wait_event(w13_ready)
+    topk = topk_ids.shape[1]
+    workspace = _get_workspace(
+        hidden_states,
+        prepared,
+        topk,
+        capacity_m_hint=workspace_capacity,
+    )
+    n = prepared.intermediate_size
+    routed_rows = m * topk
+    ids = workspace.ids[:m]
+    routing_weights = workspace.weights[:m]
+    _sanitize_topk_kernel[(triton.cdiv(routed_rows, 256),)](
+        topk_ids,
+        topk_weights,
+        ids,
+        routing_weights,
+        routed_rows,
+        prepared.num_experts,
+        BLOCK=256,
+    )
+    from sgl_kernel import moe_align_block_size
+    from sgl_kernel.scalar_type import scalar_types
+
+    moe_align_block_size(
+        ids,
+        prepared.num_experts + 1,
+        workspace.block_size,
+        workspace.sorted_ids,
+        workspace.expert_ids,
+        workspace.num_tokens_post_pad,
+        workspace.cumsum,
+        True,
+    )
+    intermediate1 = workspace.intermediate13[: routed_rows * 2 * n].view(
+        routed_rows, 2 * n
+    )
+    intermediate2 = workspace.intermediate2[:routed_rows]
+    moe_wna16_marlin_gemm(
+        hidden_states,
+        intermediate1,
+        prepared.w13,
+        workspace.empty,
+        prepared.w13_scale,
+        workspace.empty,
+        workspace.empty,
+        workspace.empty,
+        workspace.empty,
+        workspace.locks,
+        workspace.sorted_ids,
+        workspace.expert_ids,
+        workspace.num_tokens_post_pad,
+        routing_weights,
+        moe_block_size=workspace.block_size,
+        top_k=topk,
+        mul_topk_weights=False,
+        is_ep=False,
+        b_q_type=scalar_types.float4_e2m1f,
+        size_m=m,
+        size_n=2 * n,
+        size_k=k,
+        use_atomic_add=False,
+        use_fp32_reduce=True,
+        c_tmp_or_none=workspace.c_tmp,
+        empty_tensor_or_none=workspace.empty,
+        initialize_output=True,
+    )
+    w13_consumed = torch.cuda.Event()
+    w13_consumed.record(stream)
+    _swiglu_kernel[(triton.cdiv(routed_rows * n, 256),)](
+        intermediate1,
+        intermediate2,
+        routed_rows * n,
+        n,
+        0.0 if swiglu_limit is None else swiglu_limit,
+        HAS_LIMIT=swiglu_limit is not None,
+        BLOCK=256,
+    )
+    activation_ready = torch.cuda.Event()
+    activation_ready.record(stream)
+    return V4MarlinSplitContext(
+        hidden_states=hidden_states,
+        prepared=prepared,
+        workspace=workspace,
+        routing_weights=routing_weights,
+        m=m,
+        k=k,
+        n=n,
+        topk=topk,
+        routed_rows=routed_rows,
+        routed_scaling_factor=routed_scaling_factor,
+        w13_consumed=w13_consumed,
+        activation_ready=activation_ready,
+    )
+
+
+def finish_v4_marlin_moe(
+    context: V4MarlinSplitContext,
+    *,
+    w2_ready: Optional[torch.cuda.Event] = None,
+) -> tuple[torch.Tensor, torch.cuda.Event]:
+    """Run w2 and top-k reduction, publishing the last w2 reader."""
+    from sgl_kernel.scalar_type import scalar_types
+
+    workspace = context.workspace
+    stream = torch.cuda.current_stream(context.hidden_states.device)
+    stream.wait_event(context.activation_ready)
+    if w2_ready is not None:
+        stream.wait_event(w2_ready)
+    intermediate2 = workspace.intermediate2[: context.routed_rows]
+    intermediate3 = workspace.intermediate13[
+        : context.routed_rows * context.k
+    ].view(context.routed_rows, context.k)
+    moe_wna16_marlin_gemm(
+        intermediate2,
+        intermediate3,
+        context.prepared.w2,
+        workspace.empty,
+        context.prepared.w2_scale,
+        workspace.empty,
+        workspace.empty,
+        workspace.empty,
+        workspace.empty,
+        workspace.locks,
+        workspace.sorted_ids,
+        workspace.expert_ids,
+        workspace.num_tokens_post_pad,
+        context.routing_weights,
+        moe_block_size=workspace.block_size,
+        top_k=1,
+        mul_topk_weights=True,
+        is_ep=False,
+        b_q_type=scalar_types.float4_e2m1f,
+        size_m=context.routed_rows,
+        size_n=context.k,
+        size_k=context.n,
+        use_atomic_add=False,
+        use_fp32_reduce=True,
+        c_tmp_or_none=workspace.c_tmp,
+        empty_tensor_or_none=workspace.empty,
+        initialize_output=True,
+    )
+    w2_consumed = torch.cuda.Event()
+    w2_consumed.record(stream)
+    output = workspace.output[: context.m]
+    _topk_reduce_kernel[(context.m, triton.cdiv(context.k, 256))](
+        intermediate3,
+        output,
+        context.m,
+        context.k,
+        context.routed_scaling_factor,
+        TOPK=context.topk,
+        BLOCK=256,
+    )
+    return output, w2_consumed
+
+
+def warmup_v4_marlin_moe(
+    *,
+    prepared: V4MarlinPreparedWeights,
+    num_tokens: int,
+    topk: int,
+    routed_scaling_factor: float = 1.0,
+    swiglu_limit: Optional[float] = None,
+    w13_ready: Optional[torch.cuda.Event] = None,
+    w2_ready: Optional[torch.cuda.Event] = None,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> V4MarlinWarmupResult:
+    """Compile and launch the complete split Marlin path at model startup.
+
+    Triton and CUDA driver initialization is lazy even after their Python/JIT
+    modules have been loaded.  A real launch is therefore required to move
+    compilation out of the first threshold-qualified request.  The warmup is
+    deliberately shaped like the configured prefill chunk so the per-stream
+    workspace remains resident and is visible to KV-cache profiling.
+    """
+    if num_tokens <= 0:
+        raise ValueError(f"num_tokens must be positive, got {num_tokens}")
+    if topk <= 0 or topk > prepared.num_experts:
+        raise ValueError(
+            f"topk must be in [1, {prepared.num_experts}], got {topk}"
+        )
+
+    device = prepared.w13.device
+    target_stream = stream or torch.cuda.current_stream(device)
+    # Explicitly disable a possible outer inference_mode while allocating the
+    # persistent workspace.  Inference tensors cannot later be zeroed by the
+    # normal request path (moe_wna16_marlin_gemm uses c.zero_()/c_tmp.zero_()).
+    with (
+        torch.inference_mode(False),
+        torch.no_grad(),
+        torch.cuda.stream(target_stream),
+    ):
+        hidden_states = torch.zeros(
+            (num_tokens, prepared.hidden_size),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        # Route across all experts so the startup launch exercises the same
+        # alignment and multi-expert Marlin dispatch as a real prefill.
+        topk_ids = (
+            torch.arange(num_tokens * topk, dtype=torch.int32, device=device)
+            .remainder_(prepared.num_experts)
+            .view(num_tokens, topk)
+        )
+        topk_weights = torch.full(
+            (num_tokens, topk),
+            1.0 / topk,
+            dtype=torch.float32,
+            device=device,
+        )
+        context = begin_v4_marlin_moe(
+            hidden_states=hidden_states,
+            prepared=prepared,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            routed_scaling_factor=routed_scaling_factor,
+            swiglu_limit=swiglu_limit,
+            w13_ready=w13_ready,
+            workspace_capacity=num_tokens,
+        )
+        output, w2_consumed = finish_v4_marlin_moe(
+            context,
+            w2_ready=w2_ready,
+        )
+
+    # Synchronizing here is intentional: startup must finish NVCC/driver JIT
+    # and make the allocator footprint stable before KV-cache sizing begins.
+    target_stream.synchronize()
+    workspace_nbytes = sum(
+        value.numel() * value.element_size()
+        for value in vars(context.workspace).values()
+        if isinstance(value, torch.Tensor)
+    )
+    result = V4MarlinWarmupResult(
+        w13_consumed=context.w13_consumed,
+        w2_consumed=w2_consumed,
+        workspace_nbytes=workspace_nbytes,
+    )
+    del output, context, hidden_states, topk_ids, topk_weights
+    # Release only the synthetic inputs.  _WORKSPACES owns one growable
+    # per-stream capacity allocation, so it remains allocated, accepts every
+    # runtime M up to num_tokens, and reduces the subsequent KV pool.
+    torch.cuda.empty_cache()
+    return result

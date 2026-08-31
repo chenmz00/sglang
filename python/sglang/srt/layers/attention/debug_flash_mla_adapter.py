@@ -64,6 +64,7 @@ def _v4_triton_decode_dispatch(
     extra_k_cache: torch.Tensor | None = None,
     extra_indices_in_kvcache: torch.Tensor | None = None,
     extra_topk_length: torch.Tensor | None = None,
+    sm86_dynamic_workspace: Any = None,
     **_unused: Any,
 ) -> Tuple[torch.Tensor, None]:
     """Translate V4 backend's input_dict into the Triton kernel signature.
@@ -123,7 +124,16 @@ def _v4_triton_decode_dispatch(
 
     if swa_cache.shape[-1] == 1024:
         # BF16 cache (nope 448×2 + rope 64×2 = 1024 bytes)
-        decode_sparse_attention_bf16(
+        decode_bf16 = decode_sparse_attention_bf16
+        dynamic_kwargs = {}
+        if sm86_dynamic_workspace is not None:
+            from sglang.srt.layers.attention.nsa.v4_triton_kernel_sm86_dynamic import (
+                decode_sparse_attention_bf16_dynamic,
+            )
+
+            decode_bf16 = decode_sparse_attention_bf16_dynamic
+            dynamic_kwargs["workspace"] = sm86_dynamic_workspace
+        decode_bf16(
             q=q_2d if q_2d.dtype == torch.bfloat16 else q_2d.to(torch.bfloat16),
             swa_cache=swa_cache,
             swa_indices=indices,
@@ -134,6 +144,7 @@ def _v4_triton_decode_dispatch(
             extra_cache=extra_cache,
             extra_indices=extra_indices_in_kvcache,
             extra_lens=extra_lens,
+            **dynamic_kwargs,
         )
     else:
         decode_sparse_attention_triton(

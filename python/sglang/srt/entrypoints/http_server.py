@@ -198,6 +198,7 @@ class _GlobalState:
     #         )
     # }
     remote_instance_transfer_engine_info: Optional[Dict] = None
+    startup_compile_warmup: Optional[Dict[str, Any]] = None
 
 
 _global_state: Optional[_GlobalState] = None
@@ -586,6 +587,11 @@ async def model_info():
         "weight_version": _global_state.tokenizer_manager.server_args.weight_version,
         # "hf_config": model_config.hf_config.to_dict(),
     }
+    if _global_state.startup_compile_warmup is not None:
+        result["compile_warmup_seconds"] = _global_state.startup_compile_warmup[
+            "compile_warmup_seconds"
+        ]
+        result["startup_compile_warmup"] = _global_state.startup_compile_warmup
     return result
 
 
@@ -740,6 +746,29 @@ async def flush_cache():
         content="Cache flushed.\nPlease check backend logs for more details. "
         "(When there are running or waiting requests, the operation will not be performed.)\n",
         status_code=200 if ret.success else HTTPStatus.BAD_REQUEST,
+    )
+
+
+@app.post("/internal/wait_for_async_compile")
+async def wait_for_async_compile():
+    """Readiness barrier for compiler jobs owned by scheduler processes."""
+    warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
+    timeout_seconds = warmup_timeout if warmup_timeout > 0 else 600
+    results = await _global_state.tokenizer_manager.wait_for_async_compile(
+        timeout_seconds=timeout_seconds
+    )
+    success = all(result.success for result in results)
+    payload = {
+        "success": success,
+        "wait_seconds": max((result.wait_seconds for result in results), default=0.0),
+        "max_pending_jobs": max(
+            (result.max_pending_jobs for result in results), default=0
+        ),
+        "ranks": [dataclasses.asdict(result) for result in results],
+    }
+    return ORJSONResponse(
+        status_code=200 if success else HTTPStatus.INTERNAL_SERVER_ERROR,
+        content=payload,
     )
 
 
@@ -1765,13 +1794,28 @@ def _execute_server_warmup(server_args: ServerArgs):
             request_name = "/generate"
     else:
         request_name = "/encode"
+    kt_decode_warmup = (
+        server_args.kt_weight_path is not None
+        and model_info["is_generation"]
+        and not is_vlm
+        and server_args.disaggregation_mode == "null"
+    )
     max_new_tokens = 8 if model_info["is_generation"] else 1
     json_data = {
         "sampling_params": {
-            "temperature": 0,
+            # The KT decode profile uses the stochastic sampler.
+            # Exercising it here avoids leaving that compiled branch for the
+            # first real request; non-KT warmup behavior remains unchanged.
+            "temperature": 1.0 if kt_decode_warmup else 0,
             "max_new_tokens": max_new_tokens,
         },
     }
+    if kt_decode_warmup:
+        json_data["sampling_params"]["top_p"] = 0.95
+    if model_info["is_generation"]:
+        # A warmup that stops on the first sampled EOS only exercises extend.
+        # Force enough output to traverse the real BS=1 decode graph as well.
+        json_data["sampling_params"]["ignore_eos"] = True
     if server_args.skip_tokenizer_init:
         json_data["input_ids"] = [[10, 11, 12] for _ in range(server_args.dp_size)]
         # TODO Workaround the bug that embedding errors for list of size 1
@@ -1823,15 +1867,73 @@ def _execute_server_warmup(server_args: ServerArgs):
 
     # Send a warmup request
     warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
+    request_timeout = warmup_timeout if warmup_timeout > 0 else 600
+    compile_warmup_start = time.perf_counter() if kt_decode_warmup else None
     try:
         if server_args.disaggregation_mode == "null":
+            decode_warmup_start = time.perf_counter()
             res = requests.post(
                 url + request_name,
                 json=json_data,
                 headers=headers,
-                timeout=warmup_timeout if warmup_timeout > 0 else 600,
+                timeout=request_timeout,
             )
             assert res.status_code == 200, f"{res.text}"
+            decode_warmup_seconds = time.perf_counter() - decode_warmup_start
+
+            if kt_decode_warmup:
+                response_payload = res.json()
+                response_items = (
+                    response_payload
+                    if isinstance(response_payload, list)
+                    else [response_payload]
+                )
+                completion_tokens = [
+                    int(item.get("meta_info", {}).get("completion_tokens", 0))
+                    for item in response_items
+                ]
+                assert completion_tokens and min(completion_tokens) >= 2, (
+                    "KT startup warmup did not execute decode: "
+                    f"completion_tokens={completion_tokens}"
+                )
+
+                compile_res = requests.post(
+                    url + "/internal/wait_for_async_compile",
+                    headers=headers,
+                    timeout=request_timeout,
+                )
+                assert compile_res.status_code == 200, f"{compile_res.text}"
+                compile_pool_metrics = compile_res.json()
+                compile_warmup_seconds = (
+                    time.perf_counter() - compile_warmup_start
+                )
+                _global_state.startup_compile_warmup = {
+                    "compile_warmup_seconds": compile_warmup_seconds,
+                    "decode_warmup_seconds": decode_warmup_seconds,
+                    "async_compile_pool_wait_seconds": compile_pool_metrics[
+                        "wait_seconds"
+                    ],
+                    "async_compile_max_pending_jobs": compile_pool_metrics[
+                        "max_pending_jobs"
+                    ],
+                    "completion_tokens_per_dp_rank": completion_tokens,
+                    "local_batch_size": 1,
+                    "dp_size": server_args.dp_size,
+                }
+                logger.info(
+                    "KT BS=1 decode capture/compile warmup complete: "
+                    "compile_warmup_seconds=%.3f decode_warmup_seconds=%.3f "
+                    "async_compile_pool_wait_seconds=%.3f "
+                    "max_pending_jobs=%d completion_tokens=%s",
+                    compile_warmup_seconds,
+                    decode_warmup_seconds,
+                    compile_pool_metrics["wait_seconds"],
+                    compile_pool_metrics["max_pending_jobs"],
+                    completion_tokens,
+                )
+
+            # Readiness changes only after both the real decode and the
+            # scheduler-owned compile-pool barrier have completed.
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:

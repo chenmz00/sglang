@@ -80,6 +80,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqOutput,
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
+    WaitForAsyncCompileReqInput,
+    WaitForAsyncCompileReqOutput,
 )
 from sglang.srt.server_args import LoRARef, ServerArgs
 from sglang.srt.utils import get_bool_env_var
@@ -205,6 +207,9 @@ class TokenizerCommunicatorMixin:
         self.flush_cache_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
+        self.async_compile_communicator = _Communicator(
+            self.send_to_scheduler, server_args.dp_size
+        )
         self.clear_hicache_storage_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
@@ -309,6 +314,10 @@ class TokenizerCommunicatorMixin:
                     self.flush_cache_communicator.handle_recv,
                 ),
                 (
+                    WaitForAsyncCompileReqOutput,
+                    self.async_compile_communicator.handle_recv,
+                ),
+                (
                     ProfileReqOutput,
                     self.profile_communicator.handle_recv,
                 ),
@@ -345,6 +354,18 @@ class TokenizerCommunicatorMixin:
 
     async def flush_cache(self: TokenizerManager) -> FlushCacheReqOutput:
         return (await self.flush_cache_communicator(FlushCacheReqInput()))[0]
+
+    async def wait_for_async_compile(
+        self: TokenizerManager,
+        timeout_seconds: float,
+        quiet_period_seconds: float = 0.1,
+    ) -> List[WaitForAsyncCompileReqOutput]:
+        return await self.async_compile_communicator(
+            WaitForAsyncCompileReqInput(
+                timeout_seconds=timeout_seconds,
+                quiet_period_seconds=quiet_period_seconds,
+            )
+        )
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""

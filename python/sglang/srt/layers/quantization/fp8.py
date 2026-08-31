@@ -679,6 +679,13 @@ class Fp8LinearMethod(LinearMethodBase):
                 size_n=layer.output_size_per_partition,
                 size_k=layer.input_size_per_partition,
                 bias=bias,
+                use_fp32_reduce=not (
+                    _is_cuda
+                    and get_device_capability() == (8, 6)
+                    and envs.SGLANG_DSV4_MODE.get() == "2604"
+                    and envs.SGLANG_DSV4_FP4_EXPERTS.get()
+                    and x.shape[0] == 1
+                ),
             )
 
         if self.use_mxfp8:

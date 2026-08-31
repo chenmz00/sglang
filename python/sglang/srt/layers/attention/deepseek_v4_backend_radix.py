@@ -7,6 +7,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     List,
@@ -421,6 +422,43 @@ class DeepseekV4BackendRadix(AttentionBackend, C4IndexerBackend, CompressorBacke
             DSV4MetadataRawDecode,
         ] = None
         self._replay_forward_batch: Optional[ForwardBatch] = None  # FIXME: out-of-band
+        self._sm86_dynamic_mqa_enabled = (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) == (8, 6)
+        )
+        self._sm86_dynamic_mqa_workspaces: Dict[Tuple[int, int], Any] = {}
+
+    def _get_sm86_dynamic_mqa_workspace(
+        self,
+        q: torch.Tensor,
+        swa_indices: torch.Tensor,
+        extra_indices: Optional[torch.Tensor],
+    ) -> Any:
+        """Cache graph-stable buffers sized from the original index tables."""
+        if not self._sm86_dynamic_mqa_enabled:
+            return None
+
+        q_2d = q.squeeze(1) if q.ndim == 4 else q
+        if q_2d.ndim != 3 or q_2d.shape[0] != 1:
+            return None
+
+        capacity = swa_indices.shape[-1]
+        if extra_indices is not None:
+            capacity += extra_indices.shape[-1]
+        key = (q_2d.shape[1], capacity)
+        workspace = self._sm86_dynamic_mqa_workspaces.get(key)
+        if workspace is None:
+            from sglang.srt.layers.attention.nsa.v4_triton_kernel_sm86_dynamic import (
+                SM86DynamicMQAWorkspace,
+            )
+
+            workspace = SM86DynamicMQAWorkspace.allocate(
+                q=q_2d,
+                swa_indices=swa_indices,
+                extra_indices=extra_indices,
+            )
+            self._sm86_dynamic_mqa_workspaces[key] = workspace
+        return workspace
 
     def _move_to_device(self, x: List[int]) -> torch.Tensor:
         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
@@ -1128,6 +1166,14 @@ class DeepseekV4BackendRadix(AttentionBackend, C4IndexerBackend, CompressorBacke
                     extra_indices.shape[-1] % 64 == 0
                 ), f"{extra_indices.shape=}'s last dimension is not aligned to 64"
 
+            sm86_dynamic_workspace = None
+            if k_cache_total_dim == 1024:
+                sm86_dynamic_workspace = self._get_sm86_dynamic_mqa_workspace(
+                    q=q,
+                    swa_indices=swa_page_indices,
+                    extra_indices=extra_indices,
+                )
+
             input_dict = dict(
                 q=q,
                 k_cache=swa_k_cache,
@@ -1143,6 +1189,7 @@ class DeepseekV4BackendRadix(AttentionBackend, C4IndexerBackend, CompressorBacke
                 extra_k_cache=extra_k_cache,
                 extra_indices_in_kvcache=extra_indices,
                 extra_topk_length=extra_topk_lengths,
+                sm86_dynamic_workspace=sm86_dynamic_workspace,
             )
 
             backend = envs.SGLANG_FLASHMLA_BACKEND_OVERRIDE.get()

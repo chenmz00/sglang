@@ -433,12 +433,13 @@ class ModelRunnerKVCacheMixin:
         )
 
         pool_sizes = calculator.get_pool_sizes_by_profiling(self)
+        max_total_tokens_configured = self.server_args.max_total_tokens
         if (
-            self.server_args.max_total_tokens is not None
-            and pool_sizes.full_max_total_num_tokens > self.max_total_num_tokens
+            max_total_tokens_configured is not None
+            and pool_sizes.full_max_total_num_tokens > max_total_tokens_configured
         ):
             pool_sizes = calculator.get_pool_sizes_by_configuration(
-                max_total_tokens=self.max_total_num_tokens
+                max_total_tokens=max_total_tokens_configured
             )
 
         self.full_max_total_num_tokens = pool_sizes.full_max_total_num_tokens
@@ -468,6 +469,10 @@ class ModelRunnerKVCacheMixin:
     def init_memory_pool(self: ModelRunner):
         max_num_reqs = self.server_args.max_running_requests
         max_total_tokens_configured = self.server_args.max_total_tokens
+        use_dsv4_memory_calculator = (
+            self.is_hybrid_swa
+            and self.model_config.is_swa_with_compressed_attention
+        )
         self.max_total_num_tokens = self.profile_max_num_token()
 
         if max_num_reqs is None:
@@ -504,7 +509,10 @@ class ModelRunnerKVCacheMixin:
                     max_num_reqs, self.server_args.max_running_requests // self.dp_size
                 )
 
-        if max_total_tokens_configured is not None:
+        if (
+            max_total_tokens_configured is not None
+            and not use_dsv4_memory_calculator
+        ):
             if max_total_tokens_configured > self.max_total_num_tokens:
                 logging.warning(
                     f"max_total_tokens={max_total_tokens_configured} is larger than the profiled value "

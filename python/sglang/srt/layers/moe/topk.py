@@ -1027,7 +1027,12 @@ def select_experts(
         # the scaling here after the call. M3 needs this.
         _apply_rsf_post = apply_routed_scaling_factor_on_output
         if scoring_func == "sqrtsoftplus":
-            if envs.SGLANG_OPT_USE_JIT_KERNEL_FUSED_TOPK.get():
+            if envs.SGLANG_OPT_USE_JIT_KERNEL_FUSED_TOPK.get() or (
+                _is_cuda
+                and torch.cuda.get_device_capability() == (8, 6)
+                and envs.SGLANG_DSV4_MODE.get() == "2604"
+                and envs.SGLANG_DSV4_FP4_EXPERTS.get()
+            ):
                 from sglang.srt.layers.moe.deepseek_v4_topk import (
                     biased_topk_jit_kernel_impl as biased_topk_impl,
                 )

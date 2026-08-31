@@ -1183,6 +1183,20 @@ class FlushCacheReqOutput(BaseReq):
 
 
 @dataclass
+class WaitForAsyncCompileReqInput(BaseReq):
+    timeout_seconds: float
+    quiet_period_seconds: float = 0.1
+
+
+@dataclass
+class WaitForAsyncCompileReqOutput(BaseReq):
+    success: bool
+    wait_seconds: float
+    max_pending_jobs: int
+    message: str = ""
+
+
+@dataclass
 class AttachHiCacheStorageReqInput(BaseReq):
     """Dynamically attach (enable) HiCache storage backend at runtime.
 

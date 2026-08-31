@@ -659,7 +659,8 @@ class DeepseekV2MoE(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         input_ids: Optional[torch.Tensor] = None,
         input_ids_global: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        return_uncombined: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self._should_use_mega_moe(hidden_states):
             return self.forward_mega_moe(
                 hidden_states,
@@ -668,13 +669,35 @@ class DeepseekV2MoE(nn.Module):
             )
 
         if not self._enable_a2a_moe:
+            kt_ep = is_wrapped_method(self.experts.quant_method, "kt_ep")
+            if (
+                kt_ep
+                and self.alt_stream is not None
+                and self.num_fused_shared_experts == 0
+                and hasattr(self, "shared_experts")
+                and not self._fuse_shared_experts_inside_sbo
+                and not use_intel_amx_backend(
+                    self.shared_experts.gate_up_proj
+                )
+                and hidden_states.shape[0] > 0
+                and get_is_capture_mode()
+            ):
+                return self.forward_normal_kt_dual_stream(
+                    hidden_states,
+                    should_allreduce_fusion,
+                    use_reduce_scatter,
+                    gemm_output_zero_allocator,
+                    input_ids,
+                    input_ids_global=input_ids_global,
+                    return_uncombined=return_uncombined,
+                )
             if (
                 envs.SGLANG_OPT_ALLOW_SHARED_EXPERT_DUAL_STREAM.get()
                 and self.alt_stream is not None
                 and self.num_fused_shared_experts == 0
                 and hidden_states.shape[0] > 0
                 and get_is_capture_mode()
-                and not is_wrapped_method(self.experts.quant_method, "kt_ep")
+                and not kt_ep
             ):
                 return self.forward_normal_dual_stream(
                     hidden_states,
@@ -698,6 +721,92 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )
 
+    def forward_normal_kt_dual_stream(
+        self,
+        hidden_states: torch.Tensor,
+        should_allreduce_fusion: bool = False,
+        use_reduce_scatter: bool = False,
+        gemm_output_zero_allocator: BumpAllocator = None,
+        input_ids: Optional[torch.Tensor] = None,
+        input_ids_global: Optional[torch.Tensor] = None,
+        return_uncombined: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Overlap the GPU shared expert with KT's routed CPU experts.
+
+        Keep the routed branch on the CUDA-graph capture stream because the KT
+        wrapper attaches its D2H copies, host callbacks and completion event to
+        that stream.  Only the independent shared expert moves to alt_stream.
+        The fork is recorded before routing starts, so launching the routed
+        branch first lets gate/top-k submit the long CPU task as early as
+        possible; the shared Marlin kernels then run while KT waits on CPU.
+        """
+
+        current_stream = torch.cuda.current_stream(hidden_states.device)
+
+        # Fork at the point where hidden_states becomes ready.  Do this before
+        # adding routed work to current_stream; otherwise alt_stream would wait
+        # for the CPU MoE completion and there would be no overlap.
+        self.alt_stream.wait_stream(current_stream)
+
+        # Route first on the original stream.  KTEPWrapperMethod returns after
+        # enqueueing its stream-ordered host callbacks, so Python can enqueue
+        # the shared branch while the captured graph is waiting for CPUInfer.
+        topk_output = self._route_normal(
+            hidden_states, gemm_output_zero_allocator, input_ids_global
+        )
+        final_hidden_states = self.experts(hidden_states, topk_output)
+
+        with torch.cuda.stream(self.alt_stream):
+            shared_output = self._forward_shared_experts(
+                hidden_states, gemm_output_zero_allocator
+            )
+
+        # shared_output was allocated and produced on alt_stream but is
+        # consumed on current_stream.  Record that use so the caching allocator
+        # cannot recycle its storage after alt_stream completes but before the
+        # final add on current_stream executes.
+        shared_output.record_stream(current_stream)
+        current_stream.wait_stream(self.alt_stream)
+        if return_uncombined and self.tp_size == 1:
+            return final_hidden_states, shared_output
+
+        final_hidden_states *= self.routed_scaling_factor
+        final_hidden_states += shared_output
+
+        if (
+            self.tp_size > 1
+            and not should_allreduce_fusion
+            and not use_reduce_scatter
+            and not should_use_flashinfer_cutlass_moe_fp4_allgather()
+        ):
+            final_hidden_states = tensor_model_parallel_all_reduce(
+                final_hidden_states
+            )
+        return final_hidden_states
+
+    def _route_normal(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: BumpAllocator,
+        input_ids_global: Optional[torch.Tensor],
+    ):
+        if (
+            self.is_hash
+            and _is_cuda
+            and _device_sm == 86
+            and envs.SGLANG_DSV4_MODE.get() == "2604"
+            and envs.SGLANG_DSV4_FP4_EXPERTS.get()
+            and hidden_states.shape[0] == 1
+            and input_ids_global is not None
+            and self.num_fused_shared_experts == 0
+        ):
+            return self.topk.forward_selective_m1(
+                hidden_states, self.gate.weight, input_ids_global
+            )
+        router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+        topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
+        return self.topk(hidden_states, router_logits, **topk_kwargs)
+
     def forward_normal_dual_stream(
         self,
         hidden_states: torch.Tensor,
@@ -716,9 +825,9 @@ class DeepseekV2MoE(nn.Module):
 
         with torch.cuda.stream(self.alt_stream):
             # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
-            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+            topk_output = self._route_normal(
+                hidden_states, gemm_output_zero_allocator, input_ids_global
+            )
             final_hidden_states = self.experts(hidden_states, topk_output)
             if not _is_cuda or is_wrapped_method(self.experts.quant_method, "kt_ep"):
                 final_hidden_states *= self.routed_scaling_factor
@@ -765,10 +874,9 @@ class DeepseekV2MoE(nn.Module):
                 shared_output = self._forward_shared_experts(
                     hidden_states, gemm_output_zero_allocator
                 )
-            # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
-            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+            topk_output = self._route_normal(
+                hidden_states, gemm_output_zero_allocator, input_ids_global
+            )
         else:
             shared_output = None
             topk_output = self.topk.empty_topk_output(hidden_states.device)

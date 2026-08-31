@@ -90,6 +90,11 @@ from sglang.srt.layers.attention.nsa.utils_v4 import (
 )
 from sglang.srt.layers.communicator import LayerScatterModes, get_attn_tp_context
 from sglang.srt.layers.deepseek_v4_rope import apply_rotary_emb_triton
+from sglang.srt.layers.dsv4_decode_sm86 import (
+    combine_routed_shared_mhc_post,
+    use_dsv4_sm86_decode_kernels,
+    warmup_combine_routed_shared_mhc_post,
+)
 from sglang.srt.layers.dp_attention import (
     _DpGatheredBufferWrapper,
     attn_tp_all_gather,
@@ -108,7 +113,6 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
-from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.compress_state import CompressStatePool
@@ -137,6 +141,31 @@ MOE_BIT_WISE_EQUAL_MODE = False
 ATTN_BIT_WISE_EQUAL_MODE = False
 COMPRESSOR_BIT_WISE_EQUAL_MODE = False
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
+
+
+def _dsv4_rope_cache_seqlen(config: DeepSeekV4Config) -> int:
+    """Size the native DSV4 RoPE table to the configured runtime context."""
+
+    checkpoint_limit = int(config.max_position_embeddings)
+    runtime_limit = int(
+        getattr(config, "context_len", checkpoint_limit) or checkpoint_limit
+    )
+    if runtime_limit >= checkpoint_limit:
+        return checkpoint_limit
+
+    args = get_global_server_args()
+    steps = int(getattr(args, "speculative_num_steps", 0) or 0)
+    draft_tokens = int(getattr(args, "speculative_num_draft_tokens", 0) or 0)
+    reserve = (
+        runtime_limit
+        + steps
+        * draft_tokens
+        * envs.SGLANG_SPEC_EXPANSION_SAFETY_FACTOR.get()
+        + envs.SGLANG_ROPE_CACHE_SAFETY_MARGIN.get()
+    )
+    alignment = envs.SGLANG_ROPE_CACHE_ALIGN.get()
+    reserve = (reserve + alignment - 1) // alignment * alignment
+    return min(checkpoint_limit, reserve)
 
 
 if TYPE_CHECKING:
@@ -227,7 +256,7 @@ class Compressor(nn.Module):
         config: DeepSeekV4Config,
         layer_id: int,
         is_in_indexer: bool,
-        rotary_emb: RotaryEmbedding,
+        rotary_emb: Optional[RotaryEmbedding],
         freqs_cis: torch.Tensor,
         compress_ratio: Literal[0, 4, 128],
         head_dim: int,
@@ -360,7 +389,7 @@ class C4Indexer(nn.Module):
         self,
         config: DeepSeekV4Config,
         layer_id: int,
-        rotary_emb: RotaryEmbedding,
+        rotary_emb: Optional[RotaryEmbedding],
         freqs_cis: torch.Tensor,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
@@ -517,15 +546,9 @@ class MQALayer(nn.Module):
             config.compress_rope_theta if self.compress_ratio else config.rope_theta
         )
 
-        self.rotary_emb = get_rope_wrapper(
-            head_size=self.rope_head_dim,
-            rotary_dim=self.rope_head_dim,
-            max_position=config.max_position_embeddings,
-            base=rope_base,
-            rope_scaling=rope_scaling,
-            is_neox_style=False,
-            device=get_global_server_args().device,
-        )
+        # DSV4 attention, compressor and indexer consume freqs_cis directly.
+        # Keeping the generic RotaryEmbedding retained an unused FP32 table.
+        self.rotary_emb = None
 
         from sglang.srt.layers.deepseek_v4_rope import precompute_freqs_cis
 
@@ -550,9 +573,17 @@ class MQALayer(nn.Module):
             original_seq_len = rope_scaling["original_max_position_embeddings"]
 
         rope_scaling = config.rope_scaling
+        rope_cache_seqlen = _dsv4_rope_cache_seqlen(config)
+        if self.layer_id == 0 and rope_cache_seqlen < config.max_position_embeddings:
+            logger.info(
+                "DSV4 RoPE cache follows runtime context: %d positions "
+                "(checkpoint limit=%d)",
+                rope_cache_seqlen,
+                config.max_position_embeddings,
+            )
         freqs_cis = precompute_freqs_cis(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=rope_cache_seqlen,
             original_seq_len=original_seq_len,
             base=rope_base,
             factor=rope_scaling["factor"],
@@ -599,7 +630,13 @@ class MQALayer(nn.Module):
                 )
 
         self.attn_sink = nn.Parameter(torch.empty(self.n_heads, dtype=torch.float32))
-        self.fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
+        # On RTX 3090 the two M=1 Marlin launches are bandwidth/launch bound.
+        # Keep the already-supported checkpoint fusion permanently enabled on
+        # this production path instead of requiring a benchmark-only switch.
+        self.fuse_wqa_wkv = (
+            envs.SGLANG_OPT_FUSE_WQA_WKV.get()
+            or use_dsv4_sm86_decode_kernels()
+        )
         if self.fuse_wqa_wkv:
             self.wqkv_a = ReplicatedLinear(
                 self.hidden_size,
@@ -634,17 +671,25 @@ class MQALayer(nn.Module):
             tp_size=attn_tp_size,
         )
         self.kv_norm = RMSNorm(self.head_dim, eps=self.eps)
+        self.use_grouped_fp8_marlin_wo_a = (
+            use_dsv4_sm86_decode_kernels()
+            and envs.SGLANG_DSV4_MODE.get() == "2604"
+            and envs.SGLANG_DSV4_FP4_EXPERTS.get()
+            and quant_config is not None
+            and getattr(quant_config, "weight_block_size", None) == [128, 128]
+        )
+        wo_a_uses_fp8 = _FP8_WO_A_GEMM or self.use_grouped_fp8_marlin_wo_a
         self.wo_a = ColumnParallelLinear(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * self.o_lora_rank,
             bias=False,
-            quant_config=quant_config if _FP8_WO_A_GEMM else None,
+            quant_config=quant_config if wo_a_uses_fp8 else None,
             prefix=add_prefix("wo_a", prefix),
             tp_rank=attn_tp_rank,
             tp_size=attn_tp_size,
-            **({} if _FP8_WO_A_GEMM else {"params_dtype": torch.bfloat16}),
+            **({} if wo_a_uses_fp8 else {"params_dtype": torch.bfloat16}),
         )
-        if _FP8_WO_A_GEMM:
+        if wo_a_uses_fp8:
             assert hasattr(
                 self.wo_a, "weight_scale_inv"
             ), "FP8 quant_config must create weight_scale_inv"
@@ -935,7 +980,25 @@ class MQALayer(nn.Module):
 
         o = o.view(o.shape[0], self.n_local_groups, -1)
 
-        if _FP8_WO_A_GEMM:
+        if self.use_grouped_fp8_marlin_wo_a:
+            from sglang.srt.layers.quantization.grouped_fp8_marlin_wo_a import (
+                dequant_grouped_fp8_wo_a_for_prefill,
+                grouped_fp8_marlin_wo_a,
+            )
+
+            if forward_batch.forward_mode.is_decode() or (
+                forward_batch.forward_mode.is_target_verify()
+            ):
+                # Verification is decode-like: use the resident grouped
+                # layout instead of dequantizing a BF16 matrix on every layer.
+                o = grouped_fp8_marlin_wo_a(self.wo_a, o)
+            else:
+                # Preserve the existing BF16 prefill math without keeping 43
+                # BF16 wo_a matrices resident.  Layers share one scratch per
+                # CUDA stream so concurrent prefills cannot overwrite it.
+                wo_a = dequant_grouped_fp8_wo_a_for_prefill(self.wo_a)
+                o = torch.einsum("tgd,grd->tgr", o, wo_a)
+        elif _FP8_WO_A_GEMM:
             import deep_gemm
 
             T, G, D = o.shape
@@ -1039,6 +1102,36 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.nsa_enable_prefill_cp = is_nsa_enable_prefill_cp()
 
+        self._use_sm86_decode_kernels = use_dsv4_sm86_decode_kernels()
+        if self._use_sm86_decode_kernels:
+            self.register_buffer(
+                "_mhc_pre_partial",
+                torch.empty((25, 32), dtype=torch.float32),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_mhc_pre_output",
+                torch.empty((1, config.hidden_size), dtype=torch.bfloat16),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_mhc_pre_post",
+                torch.empty((1, hc_mult), dtype=torch.float32),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_mhc_pre_comb",
+                torch.empty((1, hc_mult, hc_mult), dtype=torch.float32),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_mhc_fused_post_output",
+                torch.empty(
+                    (1, hc_mult, config.hidden_size), dtype=torch.bfloat16
+                ),
+                persistent=False,
+            )
+
     def _is_layer_sparse(self, layer_id: int, is_nextn: bool) -> bool:
         if envs.SGLANG_DSV4_MODE.get() == "2604":
             first_k_dense_replace = 0
@@ -1078,7 +1171,36 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
             return y, post, comb
 
-        if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (
+            self._use_sm86_decode_kernels
+            and x.shape == (1, self.hc_mult, self.config.hidden_size)
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+        ):
+            from sglang.jit_kernel.deepseek_v4_decode_sm86 import mhc_pre_m1
+
+            return mhc_pre_m1(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                self._mhc_pre_partial,
+                self._mhc_pre_output,
+                self._mhc_pre_post,
+                self._mhc_pre_comb,
+                rms_eps=self.rms_norm_eps,
+                mix_eps=self.hc_eps,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+
+        # On SM86 the dynamic TileLang path avoids the large FP32 broadcast
+        # materialized by the torch fallback for ordinary prefill/batched rows.
+        if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or (
+            self._use_sm86_decode_kernels
+            and x.is_cuda
+            and x.ndim == 3
+            and x.shape[-1] == self.config.hidden_size
+        ):
             from sglang.srt.layers.mhc import mhc_pre
 
             post, comb, y = mhc_pre(
@@ -1137,7 +1259,9 @@ class DeepseekV4DecoderLayer(nn.Module):
                 (0, self.hc_mult, x.shape[-1]), dtype=x.dtype, device=x.device
             )
 
-        if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+        if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() or (
+            self._use_sm86_decode_kernels and x.is_cuda
+        ):
             from sglang.srt.layers.mhc import mhc_post
 
             return mhc_post(x, residual, post, comb)
@@ -1216,12 +1340,25 @@ class DeepseekV4DecoderLayer(nn.Module):
             hidden_states = _a2a_scatter_chunks[r].contiguous()
             input_ids = input_ids.tensor_split(s)[r].contiguous()
             input_ids_global = input_ids_global.tensor_split(s)[r].contiguous()
-        hidden_states = self.mlp(
-            hidden_states,
-            forward_batch,
-            input_ids=input_ids,
-            input_ids_global=input_ids_global,
-        )
+        if isinstance(self.mlp, deepseek_v2.DeepseekV2MoE):
+            hidden_states = self.mlp(
+                hidden_states,
+                forward_batch,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                return_uncombined=self._use_sm86_decode_kernels
+                and hidden_states.shape[0] == 1
+                and forward_batch.forward_mode.is_decode()
+                and get_attention_dp_size() == 1
+                and get_attention_tp_size() == 1,
+            )
+        else:
+            hidden_states = self.mlp(
+                hidden_states,
+                forward_batch,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+            )
         if _use_tp_moe_gather:
             hidden_states, global_hidden_states = get_local_dp_buffer(), hidden_states
             dp_scatter(hidden_states, global_hidden_states, forward_batch)
@@ -1231,7 +1368,19 @@ class DeepseekV4DecoderLayer(nn.Module):
             attn_tp_all_gather(gathered, hidden_states.contiguous())
             hidden_states = torch.cat(gathered)
 
-        hidden_states = self.hc_post(hidden_states, residual, post, comb)
+        if isinstance(hidden_states, tuple):
+            routed_output, shared_output = hidden_states
+            hidden_states = combine_routed_shared_mhc_post(
+                routed_output,
+                shared_output,
+                residual,
+                post,
+                comb,
+                routed_scale=self.mlp.routed_scaling_factor,
+                out=self._mhc_fused_post_output,
+            )
+        else:
+            hidden_states = self.hc_post(hidden_states, residual, post, comb)
 
         if envs.SGLANG_DSV4_2604_SUBMODE.get() == "2604B":
             assert deepseek_v4_moe_code_path_checker.observed == 1
@@ -1305,6 +1454,24 @@ class DeepseekV4Model(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ):
+        if (
+            x.is_cuda
+            and x.ndim == 3
+            and x.is_contiguous()
+            and x.shape[1] == 4
+            and hc_fn.dtype == torch.float32
+            and hc_fn.is_contiguous()
+        ):
+            from sglang.srt.layers.mhc_head import fused_mhc_head
+
+            return fused_mhc_head(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+            )
         shape, dtype = x.size(), x.dtype
         x = x.flatten(1).float()
         rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
@@ -1572,8 +1739,49 @@ class DeepseekV4ForCausalLM(nn.Module):
             )
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
-        if _FP8_WO_A_GEMM:
+        grouped_attn = [
+            layer.self_attn
+            for layer in self.model.layers
+            if layer.self_attn.use_grouped_fp8_marlin_wo_a
+        ]
+        if grouped_attn:
+            from sglang.srt.layers.quantization.grouped_fp8_marlin_wo_a import (
+                prepare_grouped_fp8_marlin_wo_a,
+                warmup_grouped_fp8_marlin_wo_a,
+            )
+
+            for attn in grouped_attn:
+                prepare_grouped_fp8_marlin_wo_a(attn.wo_a, attn.n_local_groups)
+        elif _FP8_WO_A_GEMM:
             self._setup_fp8_wo_a_scales(is_nextn)
+
+        if use_dsv4_sm86_decode_kernels() and self.model.layers:
+            from sglang.jit_kernel.deepseek_v4_decode_sm86 import (
+                compile_decode_sm86_jit,
+            )
+            from sglang.jit_kernel.moe_fused_gate import (
+                _jit_moe_fused_gate_module,
+            )
+
+            compile_decode_sm86_jit()
+            _jit_moe_fused_gate_module()
+            first_layer = self.model.layers[0]
+            warmup_combine_routed_shared_mhc_post(
+                device=first_layer.hc_attn_fn.device,
+                hidden=self.config.hidden_size,
+                hc=first_layer.hc_mult,
+            )
+            if grouped_attn:
+                warmup_grouped_fp8_marlin_wo_a(grouped_attn[0].wo_a)
+            for layer in self.model.layers:
+                if (
+                    isinstance(layer.mlp, deepseek_v2.DeepseekV2MoE)
+                    and layer.mlp.is_hash
+                ):
+                    layer.mlp.topk.initialize_selective_buffers(
+                        layer.mlp.gate.weight.device
+                    )
+            torch.cuda.synchronize()
 
         if is_nextn:
             return
@@ -1689,9 +1897,14 @@ class DeepseekV4ForCausalLM(nn.Module):
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")
 
+        use_grouped_fp8_wo_a = any(
+            layer.self_attn.use_grouped_fp8_marlin_wo_a
+            for layer in self.model.layers
+        )
         if (
             envs.SGLANG_DSV4_MODE.get() == "2604"
             and not envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
+            and not use_grouped_fp8_wo_a
         ):
             if envs.SGLANG_DSV4_FP4_EXPERTS.get():
                 weights = _dequant_fp8_wo_a(weights)
@@ -1718,7 +1931,9 @@ class DeepseekV4ForCausalLM(nn.Module):
         cache_compressor_weight = {}
         COMPRESSOR_PART = ".compressor.w"
 
-        fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
+        fuse_wqa_wkv = any(
+            layer.self_attn.fuse_wqa_wkv for layer in self.model.layers
+        )
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
 
         def auto_weight_loader(module):

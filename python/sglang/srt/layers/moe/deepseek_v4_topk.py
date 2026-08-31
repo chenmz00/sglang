@@ -59,8 +59,68 @@ class HashTopK(nn.Module):
             torch.empty(vocab_size, topk - num_fused_shared_experts, dtype=torch.int32),
             requires_grad=False,
         )
+        self.register_buffer(
+            "_selective_topk_weights", None, persistent=False
+        )
+        self.register_buffer("_selective_topk_ids", None, persistent=False)
+        self.register_buffer("_selective_router_logits", None, persistent=False)
 
         assert not apply_routed_scaling_factor_on_output, "not implemented"
+
+    def initialize_selective_buffers(self, device: torch.device) -> None:
+        """Allocate graph-stable M=1 outputs during service initialization."""
+
+        routed_topk = self.topk - self.num_fused_shared_experts
+        if self._selective_topk_weights is None:
+            self._selective_topk_weights = torch.empty(
+                (1, routed_topk), dtype=torch.float32, device=device
+            )
+            self._selective_topk_ids = torch.empty(
+                (1, routed_topk), dtype=torch.int32, device=device
+            )
+            # KT consumes ids/weights only.  Retain the StandardTopKOutput
+            # contract without allocating the unused full [1,E] logits.
+            self._selective_router_logits = torch.empty(
+                (1, 0), dtype=torch.float32, device=device
+            )
+
+    def forward_selective_m1(
+        self,
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+        expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    ) -> StandardTopKOutput:
+        """Compute only the hash-selected gate rows for one decode token."""
+
+        assert self.num_fused_shared_experts == 0
+        assert self.score_func == "sqrtsoftplus"
+        assert hidden_states.shape[0] == input_ids.numel() == 1
+        if envs.SGLANG_HACK_FORCE_TID2EID_ZERO.get():
+            self.tid2eid.zero_()
+        self.initialize_selective_buffers(hidden_states.device)
+
+        from sglang.jit_kernel.deepseek_v4_decode_sm86 import hash_router_m1
+
+        topk_weights, topk_ids = hash_router_m1(
+            hidden_states,
+            gate_weight,
+            self.tid2eid,
+            input_ids,
+            self._selective_topk_weights,
+            self._selective_topk_ids,
+        )
+        topk_ids = _maybe_override_topk_ids_random(topk_ids, self.num_experts)
+        topk_ids = topk_ids_logical_to_physical(
+            topk_ids, expert_location_dispatch_info
+        )
+        _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+        return StandardTopKOutput(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            router_logits=self._selective_router_logits,
+        )
 
     def empty_topk_output(self, device: torch.device):
         topk = self.topk - self.num_fused_shared_experts

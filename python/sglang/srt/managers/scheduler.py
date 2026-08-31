@@ -133,6 +133,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
+    WaitForAsyncCompileReqInput,
+    WaitForAsyncCompileReqOutput,
 )
 from sglang.srt.managers.mm_utils import init_mm_embedding_cache, unwrap_shm_features
 from sglang.srt.managers.overlap_utils import FutureMap
@@ -1051,6 +1053,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_cache_wrapped),
+                (WaitForAsyncCompileReqInput, self.wait_for_async_compile),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
@@ -2554,6 +2557,101 @@ class Scheduler(
     def flush_cache_wrapped(self, recv_req: FlushCacheReqInput):
         success = self.flush_cache()
         return FlushCacheReqOutput(success=success)
+
+    def wait_for_async_compile(
+        self, recv_req: WaitForAsyncCompileReqInput
+    ) -> WaitForAsyncCompileReqOutput:
+        """Wait until this scheduler's already-created Inductor pool is idle.
+
+        A real decode can finish while independent Inductor subprocess jobs are
+        still draining.  The HTTP process cannot observe these futures because
+        the pool lives here in the scheduler process, so readiness must cross a
+        scheduler control message.
+        """
+        tic = time.perf_counter()
+        deadline = tic + max(0.0, recv_req.timeout_seconds)
+        quiet_period = max(0.0, recv_req.quiet_period_seconds)
+        max_pending_jobs = 0
+
+        try:
+            from torch._inductor.async_compile import AsyncCompile
+
+            # Do not create a 32-process compiler pool merely to discover that
+            # this model has never used it.
+            if AsyncCompile.process_pool.cache_info().currsize == 0:
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                return WaitForAsyncCompileReqOutput(
+                    success=True,
+                    wait_seconds=time.perf_counter() - tic,
+                    max_pending_jobs=0,
+                    message="Inductor process pool was not initialized",
+                )
+
+            pool = AsyncCompile.process_pool()
+            futures_lock = getattr(pool, "futures_lock", None)
+            pending_futures = getattr(pool, "pending_futures", None)
+            if futures_lock is None or pending_futures is None:
+                raise RuntimeError(
+                    "Inductor process pool does not expose tracked pending futures"
+                )
+
+            quiet_since = None
+            while True:
+                with futures_lock:
+                    futures = list(pending_futures.values())
+                max_pending_jobs = max(max_pending_jobs, len(futures))
+
+                if futures:
+                    quiet_since = None
+                    for future in futures:
+                        remaining = deadline - time.perf_counter()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                "timed out waiting for Inductor compile jobs"
+                            )
+                        future.result(timeout=remaining)
+                    continue
+
+                now = time.perf_counter()
+                if quiet_since is None:
+                    quiet_since = now
+                if now - quiet_since >= quiet_period:
+                    break
+                if now >= deadline:
+                    raise TimeoutError(
+                        "timed out waiting for a quiet Inductor compile pool"
+                    )
+                time.sleep(min(0.01, deadline - now))
+
+            # Compilation can lazily load CUDA modules in the parent process.
+            # Include that work in the readiness barrier as well.
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+            wait_seconds = time.perf_counter() - tic
+            logger.info(
+                "Async compile pool is idle: wait_seconds=%.3f max_pending_jobs=%d",
+                wait_seconds,
+                max_pending_jobs,
+            )
+            return WaitForAsyncCompileReqOutput(
+                success=True,
+                wait_seconds=wait_seconds,
+                max_pending_jobs=max_pending_jobs,
+            )
+        except Exception as exc:
+            wait_seconds = time.perf_counter() - tic
+            logger.exception(
+                "Failed while waiting for async compile pool after %.3f seconds",
+                wait_seconds,
+            )
+            return WaitForAsyncCompileReqOutput(
+                success=False,
+                wait_seconds=wait_seconds,
+                max_pending_jobs=max_pending_jobs,
+                message=str(exc),
+            )
 
     def clear_hicache_storage_wrapped(self, recv_req: ClearHiCacheReqInput):
         if self.enable_hierarchical_cache:

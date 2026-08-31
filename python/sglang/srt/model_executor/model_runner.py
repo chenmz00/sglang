@@ -585,20 +585,25 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Deduce KV cache dtype
         self.configure_kv_cache_dtype()
 
-        # Do not allocate the MXFP4 layerwise slots at startup.  Still account
-        # for their future capacity before KV-cache profiling, otherwise the
-        # pool can consume the VRAM needed by the first long prefill request.
-        self.mxfp4_layerwise_prefill_reservation_bytes = 0
+        # Compile/launch the MXFP4 Layerwise kernels and materialize persistent
+        # tensors/workspace before KV-cache profiling. Actual VRAM occupancy is
+        # more robust than a future-capacity estimate, especially when an
+        # explicit DSv4 token limit selects configuration-based pool sizing.
         if (
             (server_args.kt_method or "").upper() == "MXFP4"
             and (server_args.kt_gpu_prefill_token_threshold or 0) > 0
         ):
             from sglang.srt.layers.moe.kt_ep_wrapper import (
-                get_mxfp4_layerwise_prefill_reservation_bytes,
+                initialize_mxfp4_layerwise_prefill_at_startup,
             )
 
-            self.mxfp4_layerwise_prefill_reservation_bytes = (
-                get_mxfp4_layerwise_prefill_reservation_bytes()
+            initialized_managers = initialize_mxfp4_layerwise_prefill_at_startup(
+                warmup_stream=self.forward_stream
+            )
+            logger.info(
+                "Initialized %d MXFP4 Layerwise Prefill manager(s) before "
+                "KV-cache profiling",
+                initialized_managers,
             )
 
         # Init memory pool and attention backends
