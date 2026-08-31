@@ -346,7 +346,7 @@ class TestMxfp4LayerwiseStateMachine(unittest.TestCase):
         self.assertIn("self.control_stream", manager_source)
         self.assertIn("get_tp_group().device_group", manager_source)
 
-    def test_model_runner_defers_slot_allocation_until_threshold_request(self):
+    def test_model_runner_initializes_slots_before_kv_cache_profiling(self):
         target_path = (
             Path(__file__).resolve().parents[2]
             / "python/sglang/srt/model_executor/model_runner.py"
@@ -355,37 +355,62 @@ class TestMxfp4LayerwiseStateMachine(unittest.TestCase):
         apply_source = inspect.getsource(kt_ep_wrapper.KTEPWrapperMethod.apply)
 
         self.assertNotIn("finalize_mxfp4_layerwise_prefill", model_runner_source)
-        self.assertIn("self.init_memory_pool()", model_runner_source)
         self.assertIn(
+            "initialize_mxfp4_layerwise_prefill_at_startup", model_runner_source
+        )
+        self.assertLess(
+            model_runner_source.index(
+                "initialize_mxfp4_layerwise_prefill_at_startup("
+            ),
+            model_runner_source.index("self.init_memory_pool()"),
+        )
+        self.assertNotIn(
             "get_mxfp4_layerwise_prefill_reservation_bytes", model_runner_source
         )
-        self.assertIn("_get_or_initialize_mxfp4_layerwise_manager", apply_source)
+        self.assertNotIn("_get_or_initialize_mxfp4_layerwise_manager", apply_source)
+        self.assertIn("initialized before KV-cache profiling", apply_source)
 
-    def test_lazy_slots_reserve_kv_budget_without_creating_a_manager(self):
+    def test_startup_initializes_registered_manager_once_before_kv_profiling(self):
         signature = ("cuda:0", "model-a")
-        method = SimpleNamespace(
-            _full_init_args=(64, 32, torch.bfloat16), global_num_experts=2
-        )
+        method = SimpleNamespace(_mxfp4_pipeline_signature=signature)
         layer = object()
         kt_ep_wrapper._MXFP4_PREFILL_LAYER_REGISTRY[signature] = {0: (method, layer)}
+        manager = object()
+        expected_warmup_stream = object()
+
+        def initialize(
+            initialized_method, initialized_layer, *, warmup_stream=None
+        ):
+            self.assertIs(initialized_method, method)
+            self.assertIs(initialized_layer, layer)
+            self.assertIs(warmup_stream, expected_warmup_stream)
+            kt_ep_wrapper._MXFP4_LAYERWISE_MANAGERS[signature] = manager
 
         with (
             mock.patch.object(
-                kt_ep_wrapper, "_mxfp4_pipeline_runtime_supported", return_value=True
-            ),
-            mock.patch.dict(
-                sys.modules,
-                _runtime_stubs(marlin_storage_nbytes=lambda **_kwargs: 123),
-            ),
+                kt_ep_wrapper,
+                "_initialize_mxfp4_layerwise_pipeline",
+                side_effect=initialize,
+            ) as initialize_mock,
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
         ):
-            # Per raw slot: 4096 + 2048 + 1024 + 512 bytes.  The pipeline
-            # has two raw slots plus two 123-byte prepared slots.
             self.assertEqual(
-                kt_ep_wrapper.get_mxfp4_layerwise_prefill_reservation_bytes(),
-                2 * (4096 + 2048 + 1024 + 512 + 123),
+                kt_ep_wrapper.initialize_mxfp4_layerwise_prefill_at_startup(
+                    warmup_stream=expected_warmup_stream
+                ),
+                1,
+            )
+            self.assertEqual(
+                kt_ep_wrapper.initialize_mxfp4_layerwise_prefill_at_startup(
+                    warmup_stream=expected_warmup_stream
+                ),
+                0,
             )
 
-        self.assertNotIn(signature, kt_ep_wrapper._MXFP4_LAYERWISE_MANAGERS)
+        initialize_mock.assert_called_once_with(
+            method, layer, warmup_stream=expected_warmup_stream
+        )
+        self.assertIs(kt_ep_wrapper._MXFP4_LAYERWISE_MANAGERS[signature], manager)
 
     def test_lazy_manager_initialization_runs_once_per_signature(self):
         signature = ("cuda:0", "model-a")
@@ -916,6 +941,7 @@ class _SerialGpuMethod:
 
 class TestMxfp4ApplyFallbacks(unittest.TestCase):
     def setUp(self):
+        kt_ep_wrapper._MXFP4_PREFILL_LAYER_REGISTRY.clear()
         kt_ep_wrapper._MXFP4_LAYERWISE_MANAGERS.clear()
         kt_ep_wrapper._MXFP4_LAYERWISE_DISABLED_REASONS.clear()
 
@@ -994,30 +1020,21 @@ class TestMxfp4ApplyFallbacks(unittest.TestCase):
         manager.abort_round.assert_called_once_with()
         self.assertTrue(torch.equal(result.hidden_states, torch.full((8, 2), 9.0)))
 
-    def test_first_threshold_request_lazily_initializes_and_uses_manager(self):
+    def test_threshold_request_requires_startup_initialized_manager(self):
         wrapper = self._make_wrapper()
         layer = self._layer()
-        manager = mock.Mock()
-        manager.apply.return_value = "pipeline-result"
-        signature = wrapper._mxfp4_pipeline_signature
-
-        def initialize(initialized_method, initialized_layer):
-            self.assertIs(initialized_method, wrapper)
-            self.assertIs(initialized_layer, layer)
-            kt_ep_wrapper._MXFP4_LAYERWISE_MANAGERS[signature] = manager
 
         with mock.patch.object(
             kt_ep_wrapper,
             "_initialize_mxfp4_layerwise_pipeline",
-            side_effect=initialize,
         ) as initialize_mock:
-            first = self._apply(wrapper, layer, self._dispatch(4), True)
-            second = self._apply(wrapper, layer, self._dispatch(4), True)
+            with self.assertRaisesRegex(
+                RuntimeError, "initialized before KV-cache profiling"
+            ):
+                self._apply(wrapper, layer, self._dispatch(4), True)
 
-        self.assertEqual(first, "pipeline-result")
-        self.assertEqual(second, "pipeline-result")
-        initialize_mock.assert_called_once_with(wrapper, layer)
-        self.assertEqual(manager.apply.call_count, 2)
+        initialize_mock.assert_not_called()
+        self.assertEqual(wrapper.gpu_method.calls, [])
 
     def test_below_threshold_request_does_not_initialize_slots(self):
         wrapper = self._make_wrapper()
@@ -1063,23 +1080,34 @@ class TestMxfp4ApplyFallbacks(unittest.TestCase):
         self.assertTrue(torch.equal(result.hidden_states, torch.full((8, 2), 9.0)))
         self.assertEqual(len(wrapper.gpu_method.calls), 1)
 
-    def test_lazy_slot_oom_falls_through_to_hybrid_for_triggering_request(self):
+    def test_startup_slot_oom_falls_through_to_hybrid_requests(self):
         wrapper = self._make_wrapper()
         layer = self._layer()
         signature = wrapper._mxfp4_pipeline_signature
         wrapper._build_full_context = mock.Mock()
+        kt_ep_wrapper._MXFP4_PREFILL_LAYER_REGISTRY[signature] = {
+            wrapper.kt_config.layer_idx: (wrapper, layer)
+        }
 
         def initialize(_method, _layer):
             kt_ep_wrapper._MXFP4_LAYERWISE_DISABLED_REASONS[signature] = "slot OOM"
 
-        with mock.patch.object(
-            kt_ep_wrapper,
-            "_initialize_mxfp4_layerwise_pipeline",
-            side_effect=initialize,
-        ) as initialize_mock:
-            result = self._apply(wrapper, layer, self._dispatch(4), True)
+        with (
+            mock.patch.object(
+                kt_ep_wrapper,
+                "_initialize_mxfp4_layerwise_pipeline",
+                side_effect=initialize,
+            ) as initialize_mock,
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            initialized = (
+                kt_ep_wrapper.initialize_mxfp4_layerwise_prefill_at_startup()
+            )
+
+        result = self._apply(wrapper, layer, self._dispatch(4), True)
 
         initialize_mock.assert_called_once_with(wrapper, layer)
+        self.assertEqual(initialized, 0)
         self.assertIn(signature, kt_ep_wrapper._MXFP4_LAYERWISE_DISABLED_REASONS)
         wrapper._build_full_context.assert_not_called()
         self.assertTrue(torch.equal(result.hidden_states, torch.full((8, 2), 9.0)))
