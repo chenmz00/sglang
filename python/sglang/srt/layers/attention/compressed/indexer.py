@@ -332,6 +332,10 @@ def bf16_paged_mqa_logits_tilelang(
 
 _bf16_direct_indexer_module: Any = None
 
+# A single CTA serially scanning every C4 page leaves almost the entire SM86
+# device idle during batch-1 decode.  Split pages across independent CTAs;
+# each CTA owns a disjoint output range, so no reduction or atomics are needed.
+
 
 def _build_bf16_direct_paged_mqa_logits_kernel(
     head_dim: int = 128,
@@ -355,6 +359,7 @@ def _build_bf16_direct_paged_mqa_logits_kernel(
     B = block_size
     D = head_dim
     H = num_heads
+    W = 128
     d0 = T.dynamic("d0")
 
     @_tl.jit(pass_configs=_cfg)
@@ -366,30 +371,35 @@ def _build_bf16_direct_paged_mqa_logits_kernel(
         page_table: T.Tensor[(N, L), "int32"],
         o: T.Tensor[(N, S), "float32"],
     ) -> None:
-        _ = N, L, S, C, D, H, B, d0
-        with T.Kernel(N) as bx:
+        _ = N, L, S, C, D, H, B, W, d0
+        with T.Kernel(N, W) as (bx, worker_id):
             seq_len = seq_lens[bx]
+            num_pages = T.ceildiv(seq_len, B)
+            pages_per_worker = T.ceildiv(num_pages, W)
+            first_page = worker_id * pages_per_worker
+            last_page = T.min(first_page + pages_per_worker, num_pages)
             q_smem = T.alloc_shared((H, D), "bfloat16")
             q_s_frag = T.alloc_fragment((H,), "float32")
-            T.copy(q[bx, 0, 0], q_smem)
-            T.copy(weight[bx, 0], q_s_frag)
+            if first_page < last_page:
+                T.copy(q[bx, 0, 0], q_smem)
+                T.copy(weight[bx, 0], q_s_frag)
 
-            for i in T.Pipelined(T.ceildiv(seq_len, B), num_stages=2):
-                page = page_table[bx, i]
-                k_smem = T.alloc_shared((B, D), "bfloat16")
-                T.copy(kvcache_bf16[page, 0, 0], k_smem)
+                for i in T.Pipelined(first_page, last_page, num_stages=1):
+                    page = page_table[bx, i]
+                    k_smem = T.alloc_shared((B, D), "bfloat16")
+                    T.copy(kvcache_bf16[page, 0, 0], k_smem)
 
-                logits = T.alloc_fragment((B, H), "float32")
-                T.gemm(
-                    k_smem, q_smem, logits,
-                    transpose_A=False, transpose_B=True, clear_accum=True,
-                )
+                    logits = T.alloc_fragment((B, H), "float32")
+                    T.gemm(
+                        k_smem, q_smem, logits,
+                        transpose_A=False, transpose_B=True, clear_accum=True,
+                    )
 
-                for h, j in T.Parallel(H, B):
-                    logits[j, h] = T.max(logits[j, h], 0.0) * q_s_frag[h]
-                logits_sum = T.alloc_fragment((B,), "float32")
-                T.reduce_sum(logits, logits_sum, dim=1)
-                T.copy(logits_sum, o[bx, i * B])
+                    for h, j in T.Parallel(H, B):
+                        logits[j, h] = T.max(logits[j, h], 0.0) * q_s_frag[h]
+                    logits_sum = T.alloc_fragment((B,), "float32")
+                    T.reduce_sum(logits, logits_sum, dim=1)
+                    T.copy(logits_sum, o[bx, i * B])
 
     return bf16_direct_paged_mqa_logits
 
